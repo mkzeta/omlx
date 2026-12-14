@@ -13,6 +13,7 @@ from omlx.cluster.transport import (
     InterfaceAddress,
     TransportInfo,
     _run_link_command,
+    calculate_connections_per_ip,
     detect_transports,
     link_warnings,
     parse_interface_addresses,
@@ -24,6 +25,7 @@ from omlx.cluster.transport import (
     resolve_link_addresses,
     select_backend,
     shared_link_addresses,
+    verified_thunderbolt_addresses,
     verify_link_reachability,
 )
 
@@ -498,3 +500,47 @@ def test_the_detected_link_speed_is_carried_into_the_explanation():
     assert link.link_speed_gbps == 120
     assert "120 Gb/s" in link.reason
     assert link.to_dict()["source"]["address"] == "10.0.1.1"
+
+
+def test_every_answered_thunderbolt_cable_is_an_address_and_nothing_else():
+    """Three cables, one dead, and a Wi-Fi subnet: only the answered cables."""
+
+    laptop = _host(
+        "127.0.0.1",
+        [
+            ("en2", "10.0.1.1", 30),
+            ("en3", "10.0.2.1", 30),
+            ("en4", "10.0.3.1", 30),
+            ("en0", "192.168.4.21", 24),
+        ],
+        thunderbolt=("en2", "en3", "en4"),
+    )
+    studio = _host(
+        "Studio.local",
+        [
+            ("en2", "10.0.1.2", 30),
+            ("en3", "10.0.2.2", 30),
+            ("en4", "10.0.3.2", 30),
+            ("en0", "192.168.4.22", 24),
+        ],
+        thunderbolt=("en2", "en3", "en4"),
+    )
+
+    def verify(link):
+        return (link.source.address != "10.0.2.1", "the peer did not answer")
+
+    assert verified_thunderbolt_addresses(laptop, studio, verify=verify) == (
+        "10.0.1.1",
+        "10.0.3.1",
+    )
+
+
+def test_connections_per_ip_divides_one_socket_target_by_the_cable_count():
+    """Four sockets per direction is the target, whatever the cable count."""
+
+    assert calculate_connections_per_ip(1) == 4
+    assert calculate_connections_per_ip(2) == 2
+    assert calculate_connections_per_ip(3) == 1
+    assert calculate_connections_per_ip(4) == 1
+    assert calculate_connections_per_ip(0) == 1
+    assert calculate_connections_per_ip(4, target_connections=8) == 2

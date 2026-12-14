@@ -379,6 +379,7 @@ def test_autoconfigure_keeps_pipeline_on_a_ring_fabric_after_a_failed_probe(
             "backend_reason": "no RDMA devices",
             "blocker": "",
             "link": {"reason": "ok"},
+            "thunderbolt_links": 0,
             "hosts": [
                 {"host": host, "ips": [f"10.0.1.{index + 1}"], "rdma": []}
                 for index, host in enumerate(hosts)

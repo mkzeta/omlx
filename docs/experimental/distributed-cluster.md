@@ -87,7 +87,9 @@ With three or more Macs, JACCL needs a direct RDMA link between every pair.
 The cables do not have to share a subnet. Each rank is launched with the
 address it shares with rank zero, and rank zero accepts the launch connections
 on every one of those addresses. Two Macs, and Macs that share one subnet, are
-launched as before. The TCP ring still addresses each Mac by one IP, so it
+launched as before. The TCP ring lists every verified Thunderbolt cable
+between two Macs as its own addresses and stripes its connections over all
+of them. Without Thunderbolt it addresses each Mac by one IP, so that IP
 needs a subnet every Mac can reach.
 
 Rank zero is the Mac whose dashboard activates the deployment. It owns the
@@ -209,6 +211,12 @@ Prompt-cache affinity keeps requests for the deployed model on the same
 persistent rank set, allowing each rank's local cache to be reused.
 Multi-connection tuning applies only to the TCP Ring backend. JACCL owns its
 Thunderbolt RDMA connection strategy and never receives Ring-only flags.
+
+When a proposal leaves Ring connections/IP unset, oMLX scales it to the
+fabric: it divides a target of four sockets per direction by the verified
+Thunderbolt cables between the first two Macs, so four cables run one
+connection each instead of the profile's two. The chosen value is logged, and
+a typed value always wins. Setups without Thunderbolt keep the profile value.
 
 **Experimental token-only output** is opt-in. For a model whose pipeline
 forward path matches the pinned, validated contract, oMLX removes the final

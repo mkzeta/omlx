@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for authenticated cluster admin route handlers."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -1242,6 +1243,232 @@ def test_autoconfigure_uses_verified_ethernet_when_rdma_is_unreachable(
         ["192.168.4.22"],
     ]
     assert [host["rdma"] for host in body["activation"]["hosts"]] == [[], []]
+
+
+def test_autoconfigure_lists_every_thunderbolt_cable_in_the_hostfile(monkeypatch):
+    """Four cables are four ring addresses: the ring stripes over all of them."""
+
+    _readings(
+        monkeypatch,
+        {
+            "127.0.0.1": _interfaces(
+                "127.0.0.1",
+                [
+                    ("en2", "10.0.1.1", 30),
+                    ("en3", "10.0.2.1", 30),
+                    ("en4", "10.0.3.1", 30),
+                    ("en5", "10.0.4.1", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+            "studio.local": _interfaces(
+                "studio.local",
+                [
+                    ("en2", "10.0.1.2", 30),
+                    ("en3", "10.0.2.2", 30),
+                    ("en4", "10.0.3.2", 30),
+                    ("en5", "10.0.4.2", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+        },
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                ],
+            },
+        )
+        .json()
+    )
+
+    assert body["backend"] == "ring"
+    assert [host["ips"] for host in body["activation"]["hosts"]] == [
+        ["10.0.1.1", "10.0.2.1", "10.0.3.1", "10.0.4.1"],
+        ["10.0.1.2", "10.0.2.2", "10.0.3.2", "10.0.4.2"],
+    ]
+
+
+def test_autoconfigure_scales_ring_connections_to_the_cable_count(
+    monkeypatch, caplog
+):
+    """Four verified cables run one connection each, not the profile's two."""
+
+    _readings(
+        monkeypatch,
+        {
+            "127.0.0.1": _interfaces(
+                "127.0.0.1",
+                [
+                    ("en2", "10.0.1.1", 30),
+                    ("en3", "10.0.2.1", 30),
+                    ("en4", "10.0.3.1", 30),
+                    ("en5", "10.0.4.1", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+            "studio.local": _interfaces(
+                "studio.local",
+                [
+                    ("en2", "10.0.1.2", 30),
+                    ("en3", "10.0.2.2", 30),
+                    ("en4", "10.0.3.2", 30),
+                    ("en5", "10.0.4.2", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+        },
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+    caplog.set_level(logging.INFO, logger="omlx.cluster.routes")
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                ],
+            },
+        )
+        .json()
+    )
+
+    assert body["backend"] == "ring"
+    assert body["activation"]["ring_connections_per_ip"] == 1
+    assert "4 verified Thunderbolt cables -> 1 connections per IP" in caplog.text
+
+
+def test_autoconfigure_keeps_a_typed_connections_per_ip_over_the_topology(
+    monkeypatch,
+):
+    """A typed value is the operator's choice: four cables do not lower it."""
+
+    _readings(
+        monkeypatch,
+        {
+            "127.0.0.1": _interfaces(
+                "127.0.0.1",
+                [
+                    ("en2", "10.0.1.1", 30),
+                    ("en3", "10.0.2.1", 30),
+                    ("en4", "10.0.3.1", 30),
+                    ("en5", "10.0.4.1", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+            "studio.local": _interfaces(
+                "studio.local",
+                [
+                    ("en2", "10.0.1.2", 30),
+                    ("en3", "10.0.2.2", 30),
+                    ("en4", "10.0.3.2", 30),
+                    ("en5", "10.0.4.2", 30),
+                ],
+                thunderbolt={"en2", "en3", "en4", "en5"},
+            ),
+        },
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                ],
+                "ring_connections_per_ip": 7,
+            },
+        )
+        .json()
+    )
+
+    assert body["backend"] == "ring"
+    assert body["activation"]["ring_connections_per_ip"] == 7
+
+
+def test_autoconfigure_keeps_the_profile_value_without_thunderbolt_cables(
+    monkeypatch,
+):
+    """One Ethernet path is no Thunderbolt topology: the profile stands."""
+
+    _readings(
+        monkeypatch,
+        {
+            "127.0.0.1": _interfaces(
+                "127.0.0.1", [("en0", "192.168.4.21", 24)], thunderbolt=set()
+            ),
+            "studio.local": _interfaces(
+                "studio.local", [("en0", "192.168.4.22", 24)], thunderbolt=set()
+            ),
+        },
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {
+                        "node_id": "node-0",
+                        "ssh": "127.0.0.1",
+                        "ips": ["192.168.4.21"],
+                    },
+                    {
+                        "node_id": "node-1",
+                        "ssh": "studio.local",
+                        "ips": ["192.168.4.22"],
+                    },
+                ],
+            },
+        )
+        .json()
+    )
+
+    assert body["backend"] == "ring"
+    assert body["activation"]["ring_connections_per_ip"] is None
 
 
 def test_autoconfigure_preserves_manual_addresses_when_detection_is_disabled(

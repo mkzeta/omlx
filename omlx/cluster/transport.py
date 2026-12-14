@@ -812,6 +812,44 @@ def shared_link_addresses(
     return links[0]
 
 
+def verified_thunderbolt_addresses(
+    source: HostInterfaces,
+    peer: HostInterfaces,
+    *,
+    verify: LinkVerifier,
+) -> tuple[str, ...]:
+    """Every Thunderbolt address of source that reaches peer and verifies.
+
+    Two Macs joined by several cables carry one subnet per cable, and each
+    subnet is one address the TCP ring can listen on: the ring stripes its
+    sockets over every hostfile address, so all verified cables aggregate.
+    Addresses arrive in the order shared_link_addresses ranks them.
+    """
+    addresses = []
+    for candidate in _candidate_links(source, peer):
+        if candidate.kind != "thunderbolt" or candidate.source is None:
+            continue
+        reachable, _reason = verify(candidate)
+        if reachable:
+            addresses.append(candidate.source.address)
+    return tuple(addresses)
+
+
+def calculate_connections_per_ip(
+    thunderbolt_links: int,
+    target_connections: int = 4,
+) -> int:
+    """Connections per IP that holds the ring near a socket-count target.
+
+    The ring opens ``thunderbolt_links * connections_per_ip`` sockets per
+    direction and each costs a staging buffer and a thread, so dividing one
+    target by the cable count keeps that cost bounded as cables are added.
+    """
+    if thunderbolt_links <= 0:
+        return 1
+    return max(1, target_connections // thunderbolt_links)
+
+
 def link_warnings(
     source: HostInterfaces, peer: HostInterfaces, link: SharedLink
 ) -> tuple[str, ...]:

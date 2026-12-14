@@ -110,10 +110,12 @@ from .staging import (
 )
 from .strategy_benchmarks import get_strategy_benchmark_store
 from .transport import (
+    calculate_connections_per_ip,
     detect_cluster_transports,
     link_warnings,
     probe_host_interfaces,
     resolve_link_addresses,
+    verified_thunderbolt_addresses,
     verify_link_reachability,
 )
 
@@ -926,10 +928,26 @@ def _resolve_fabric(
 
     announced = links[0].source.address if links[0].source else None
     described = []
+    # The first two Macs are the pair the hostfile aggregates cables for;
+    # their verified cable count drives the adaptive connections per IP.
+    thunderbolt_links = 0
     for index, (host, link) in enumerate(zip(hosts, links)):
+        ips = [link.source.address] if link.source else []
+        if backend == "ring" and link.source is not None:
+            # The ring stripes its sockets over every address of a host, so
+            # each verified Thunderbolt cable joins the hostfile.
+            peer_host = hosts[1 if index == 0 else 0]
+            cables = verified_thunderbolt_addresses(
+                interfaces[host], interfaces[peer_host], verify=verify_once
+            )
+            if index == 0:
+                thunderbolt_links = len(cables)
+            for address in cables:
+                if address not in ips:
+                    ips.append(address)
         entry = {
             "host": host,
-            "ips": [link.source.address] if link.source else [],
+            "ips": ips,
             "interface": link.source.interface if link.source else "",
             "rdma": list(matrix.rows[index]) if backend != "ring" else [],
         }
@@ -946,8 +964,43 @@ def _resolve_fabric(
         "warnings": warnings,
         "link": (unresolved or links[0]).to_dict(),
         "rdma": rdma,
+        "thunderbolt_links": thunderbolt_links,
         "hosts": described,
     }
+
+
+def _effective_ring_connections_per_ip(
+    requested: int | None,
+    fabric: dict[str, Any] | None,
+    backend: str,
+) -> int | None:
+    """The connections per IP a proposal activates; None keeps the profile.
+
+    A typed value always wins. Without one, the verified Thunderbolt cable
+    count scales the ring toward a fixed socket target, so adding cables
+    lowers the connections each IP carries instead of stacking sockets on
+    top of the profile default.
+    """
+
+    if backend != "ring":
+        return None
+    if requested is not None:
+        return requested
+    if fabric is None or not fabric["ok"]:
+        return None
+    links = int(fabric["thunderbolt_links"])
+    if not links:
+        # No Thunderbolt cable: there is no topology to scale against, and
+        # the profile value stands for non-Thunderbolt setups.
+        return None
+    connections = calculate_connections_per_ip(links)
+    logger.info(
+        "Ring connections per IP follow the fabric: %d verified Thunderbolt "
+        "cables -> %d connections per IP",
+        links,
+        connections,
+    )
+    return connections
 
 
 @router.post("/autoconfigure")
@@ -1390,8 +1443,8 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
             "prompt_cache_ssd_max_bytes": request.prompt_cache_ssd_max_bytes,
             "max_kv_size": request.max_kv_size,
             "target_context_tokens": request.target_context_tokens,
-            "ring_connections_per_ip": (
-                request.ring_connections_per_ip if backend == "ring" else None
+            "ring_connections_per_ip": _effective_ring_connections_per_ip(
+                request.ring_connections_per_ip, fabric, backend
             ),
             "mtp": mtp,
             "tensor_parallel_size": choice.tensor_parallel_size,
