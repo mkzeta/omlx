@@ -826,6 +826,8 @@
   "cluster.active.code_numeric_placeholder": "000000",
   "cluster.active.confirm_remove": "Conferma rimozione",
   "cluster.active.confirm_unload_weights": "Conferma rilascio pesi",
+  "cluster.active.connections_per_ip": "Connections / IP",
+  "cluster.active.connections_per_ip_blurb": "ring sockets opened per link IP",
   "cluster.active.continuous_batching": "Batching continuo",
   "cluster.active.current_request": "Richiesta attuale",
   "cluster.active.current_setup": "Configurazione cluster attuale",

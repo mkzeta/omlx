@@ -826,6 +826,8 @@
   "cluster.active.code_numeric_placeholder": "000000",
   "cluster.active.confirm_remove": "Potvrdit odebrání nastavení",
   "cluster.active.confirm_unload_weights": "Potvrdit uvolnění vah",
+  "cluster.active.connections_per_ip": "Connections / IP",
+  "cluster.active.connections_per_ip_blurb": "ring sockets opened per link IP",
   "cluster.active.continuous_batching": "Continuous batching",
   "cluster.active.current_request": "Aktuální požadavek",
   "cluster.active.current_setup": "Aktuální nastavení clusteru",

@@ -1209,11 +1209,15 @@ component.apiFetch = async (url, options) => {
 def test_active_serving_status_uses_resolved_runtime_limits_and_batch_evidence():
     result = _run_wizard("""
 component.deploymentsPayload = [{
-  deployment_id: 'pool-a', model: '/models/m',
+  deployment_id: 'pool-a', model: '/models/m', backend: 'ring',
   execution: {
     profile: 'balanced', decode_concurrency: 8, prompt_concurrency: 4,
-    pipeline_microbatch_size: 4, tuning_reason: 'configured fallback',
+    pipeline_microbatch_size: 4, ring_connections_per_ip: 2,
+    tuning_reason: 'configured fallback',
   },
+}, {
+  deployment_id: 'pool-b', model: '/models/m', backend: 'jaccl',
+  execution: { profile: 'balanced' },
 }];
 component.runtimePayload = { jobs: [{
   deployment_id: 'pool-a', rank: 0, live: true,
@@ -1224,6 +1228,7 @@ component.runtimePayload = { jobs: [{
     execution: {
       profile: 'throughput', decode_concurrency: 12,
       prompt_concurrency: 6, pipeline_microbatch_size: 8,
+      ring_connections_per_ip: 4,
       tuning_reason: 'throughput profile auto-tuned for headroom',
     },
     pipeline: {
@@ -1234,10 +1239,17 @@ component.runtimePayload = { jobs: [{
 }] };
 const execution = component.deploymentExecution();
 const batch = component.deploymentBatchStatus();
+const profileLabel = component.deploymentExecutionProfileLabel();
+const ringBackend = component.deploymentBackend();
+component.selectedDeploymentId = 'pool-b';
+const jacclBackend = component.deploymentBackend();
 process.stdout.write(JSON.stringify({
-  profile: component.deploymentExecutionProfileLabel(),
+  profile: profileLabel,
   decode: execution.decode_concurrency,
   prompt: execution.prompt_concurrency,
+  ring: execution.ring_connections_per_ip,
+  ringBackend,
+  jacclBackend,
   batch,
 }));
 """)
@@ -1245,6 +1257,11 @@ process.stdout.write(JSON.stringify({
     assert result["profile"] == "Throughput"
     assert result["decode"] == 12
     assert result["prompt"] == 6
+    # The read-only socket count follows the resolved runtime execution, not
+    # the configured fallback, and the guard only passes the ring backend.
+    assert result["ring"] == 4
+    assert result["ringBackend"] == "ring"
+    assert result["jacclBackend"] == "jaccl"
     assert result["batch"]["label"] == "Batched 5"
     assert result["batch"]["target"] == 8
     assert "5 of 8" in result["batch"]["detail"]
@@ -1254,6 +1271,15 @@ process.stdout.write(JSON.stringify({
     assert "data-cluster-batching-state" in template
     assert "data-cluster-decode-concurrency" in template
     assert "data-cluster-prompt-concurrency" in template
+    assert "data-cluster-ring-connections" in template
+    assert "cluster.active.connections_per_ip" in template
+    assert "!deploymentBackend().startsWith('jaccl')" in template
+    en = json.loads((ROOT / "omlx_web/i18n/en.json").read_text())
+    for key in (
+        "cluster.active.connections_per_ip",
+        "cluster.active.connections_per_ip_blurb",
+    ):
+        assert en.get(key), f"en.json missing {key}"
 
 
 def test_active_profile_change_uses_preview_signature_for_replan_apply():

@@ -1258,6 +1258,14 @@
                     <div class="px-4 py-2 border-t border-neutral-100 text-caption text-neutral-600"
                          x-show="deploymentExecution()?.tuning_reason"
                          x-text="deploymentExecution()?.tuning_reason"></div>
+                    <div class="px-4 py-2 border-t border-neutral-100 flex flex-wrap items-center gap-2 text-caption text-neutral-600"
+                         x-show="!deploymentBackend().startsWith('jaccl')"
+                         data-cluster-ring-connections>
+                        <span class="uppercase tracking-wider text-neutral-500">{{ t('cluster.active.connections_per_ip') }}</span>
+                        <span class="font-semibold text-neutral-900 tabular-nums"
+                              x-text="deploymentExecution()?.ring_connections_per_ip ?? '—'"></span>
+                        <span>{{ t('cluster.active.connections_per_ip_blurb') }}</span>
+                    </div>
                     <div class="px-4 py-3 border-t border-neutral-100"
                          data-cluster-serving-replan>
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">

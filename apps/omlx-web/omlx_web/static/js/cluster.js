@@ -2939,11 +2939,14 @@ function clusterWizard() {
                 : window.t('cluster.backend.ring');
         },
 
-        deploymentFabricLabel() {
-            const backend = String(
+        deploymentBackend() {
+            return String(
                 this.configuredDeployment()?.backend || this.resolvedBackend(),
             );
-            return backend.startsWith('jaccl')
+        },
+
+        deploymentFabricLabel() {
+            return this.deploymentBackend().startsWith('jaccl')
                 ? window.t('cluster.deploy.fabric_jaccl')
                 : window.t('cluster.deploy.fabric_ring');
         },

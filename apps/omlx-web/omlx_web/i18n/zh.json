@@ -826,6 +826,8 @@
   "cluster.active.code_numeric_placeholder": "000000",
   "cluster.active.confirm_remove": "确认移除配置",
   "cluster.active.confirm_unload_weights": "确认卸载权重",
+  "cluster.active.connections_per_ip": "Connections / IP",
+  "cluster.active.connections_per_ip_blurb": "ring sockets opened per link IP",
   "cluster.active.continuous_batching": "连续批处理",
   "cluster.active.current_request": "当前请求",
   "cluster.active.current_setup": "当前集群配置",
