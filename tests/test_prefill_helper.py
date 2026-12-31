@@ -447,6 +447,38 @@ def test_a_dropped_connection_leaves_the_job_running():
     listener.close()
 
 
+def test_multipath_client_logs_how_many_connections_it_uses(caplog):
+    listener, thread, _server = _serve_multipath(None, 1)
+    with caplog.at_level("INFO", logger="omlx.prefill_helper.client"):
+        client = HelperClient(
+            "127.0.0.1",
+            listener.getsockname()[1],
+            TOKEN,
+            paths=(("127.0.0.1", "127.0.0.1"),) * 2,
+        )
+    assert client.link_count == 3
+    assert "uses 3 of 3 connection(s)" in caplog.text
+    client.close()
+    thread.join(10)
+    listener.close()
+
+
+def test_a_helper_without_multipath_is_noted(caplog):
+    listener, thread = _serve(None, 1)
+    with caplog.at_level("INFO", logger="omlx.prefill_helper.client"):
+        client = HelperClient(
+            "127.0.0.1",
+            listener.getsockname()[1],
+            TOKEN,
+            paths=(("127.0.0.1", "127.0.0.1"),),
+        )
+    assert client.link_count == 1
+    assert "does not report multipath" in caplog.text
+    client.close()
+    thread.join(10)
+    listener.close()
+
+
 def test_inputs_that_arrive_before_their_job_wait_for_it():
     # The connections deliver out of order, so a job's inputs can reach the
     # helper ahead of its job frame; they wait until the job does.
@@ -1540,6 +1572,44 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch, caplog)
     assert manager._commands.empty()
     assert manager.status()["state"] == "needs_files"
     manager.close()
+
+
+def test_multipath_paths_log_the_settings_and_the_links(monkeypatch, caplog):
+    fake = _FakeLauncher(None)
+    target = fake.resolve_target("node-1")
+    settings = manager_module.PrefillTransportSettings
+    monkeypatch.setattr(
+        manager_module, "_transport_settings", lambda: settings(multipath=False)
+    )
+    with caplog.at_level("INFO", logger=manager_module.logger.name):
+        assert manager_module._multipath_paths(fake, target) == ()
+    assert "multipath=False" in caplog.text
+
+    monkeypatch.setattr(
+        manager_module,
+        "_transport_settings",
+        lambda: settings(
+            interfaces=[{"local_ip": "10.0.1.1", "remote_ip": "10.0.1.2"}]
+        ),
+    )
+    with caplog.at_level("INFO", logger=manager_module.logger.name):
+        paths = manager_module._multipath_paths(fake, target)
+    assert paths == (("10.0.1.1", "10.0.1.2"),)
+    assert "10.0.1.1->10.0.1.2" in caplog.text
+
+    monkeypatch.setattr(
+        manager_module, "_transport_settings", lambda: settings()
+    )
+    monkeypatch.setattr(
+        fake,
+        "thunderbolt_paths",
+        lambda target, limit: (("10.0.2.1", "10.0.2.2"),),
+        raising=False,
+    )
+    with caplog.at_level("INFO", logger=manager_module.logger.name):
+        paths = manager_module._multipath_paths(fake, target)
+    assert paths == (("10.0.2.1", "10.0.2.2"),)
+    assert "Thunderbolt link(s) to M5max" in caplog.text
 
 
 def test_manager_retries_a_lost_helper_but_not_a_stopped_one(tmp_path, monkeypatch):

@@ -206,8 +206,21 @@ class HelperClient:
         self._pool.on_dead = self._on_dead
         self._pool.adopt("", host, port, sock)
         if paths and meta.get("multipath"):
-            for local_ip, remote_ip in paths[: multipath.MAX_LINKS - 1]:
+            wanted = paths[: multipath.MAX_LINKS - 1]
+            for local_ip, remote_ip in wanted:
                 self._pool.connect(local_ip, remote_ip, port)
+            logger.info(
+                "Prefill data channel to %s uses %d of %d connection(s)",
+                host,
+                self._pool.link_count(),
+                len(wanted) + 1,
+            )
+        elif paths:
+            logger.warning(
+                "Prefill helper on %s does not report multipath; the data "
+                "channel stays on one connection",
+                host,
+            )
         threading.Thread(target=self._keep_warm, daemon=True).start()
 
     @property

@@ -91,6 +91,11 @@ over SSH.
 
 ## Failure and diagnostics
 
+The server log notes what the transport settled on when the helper
+starts: the multipath settings in effect, the links it resolved, and how
+many connections came up; a cable that comes back after a drop is noted
+too.
+
 - One cable drops: its frames go back for the cables that are up, the job
   runs on, and oMLX reconnects the cable on its own (four attempts, growing
   delays). The server log notes the drop and the links left.

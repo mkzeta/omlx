@@ -221,6 +221,29 @@ def test_connect_joins_a_running_session(mini):
     pool.close()
 
 
+def test_a_reconnected_link_is_logged(mini, monkeypatch, caplog):
+    monkeypatch.setattr(multipath, "_RECONNECT_DELAYS_S", (0.05,))
+    pool = multipath.PathPool(TOKEN)
+    doomed = _client_socket(mini.port)
+    wire.tune(doomed)
+    wire.authenticate(doomed, TOKEN, server=False)
+    keeper = _client_socket(mini.port)
+    wire.tune(keeper)
+    wire.authenticate(keeper, TOKEN, server=False)
+    pool.adopt("", "127.0.0.1", mini.port, doomed)
+    pool.adopt("", "127.0.0.1", mini.port, keeper)
+    # shutdown wakes the pool's receive thread on every platform; a plain
+    # close can leave it blocked.
+    with caplog.at_level("INFO", logger=multipath.logger.name):
+        doomed.shutdown(socket.SHUT_RDWR)
+        deadline = time.monotonic() + 5
+        while "reconnected" not in caplog.text and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert "reconnected" in caplog.text
+    assert pool.link_count() == 2
+    pool.close()
+
+
 def test_a_refused_join_leaves_the_pool_running():
     # A helper that answers anything but "joined" costs one link, not the
     # channel: connect returns None and the pool keeps what it holds.

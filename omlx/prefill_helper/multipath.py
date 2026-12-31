@@ -280,6 +280,9 @@ class PathPool:
                 return
             fresh = self.connect(link.local_ip, link.remote_ip, link.port)
             if fresh is not None:
+                logger.info(
+                    "prefill multipath: link to %s reconnected", link.remote_ip
+                )
                 return
         logger.warning(
             "prefill multipath: link %d to %s stayed down", link.index, link.remote_ip

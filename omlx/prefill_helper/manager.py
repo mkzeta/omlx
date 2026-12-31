@@ -95,6 +95,10 @@ def _transport_settings() -> PrefillTransportSettings:
         return PrefillTransportSettings()
 
 
+def _link_text(paths: tuple[tuple[str, str], ...]) -> str:
+    return ", ".join(f"{local}->{remote}" for local, remote in paths)
+
+
 def _multipath_paths(
     launcher: Any, target: Any
 ) -> tuple[tuple[str, str], ...]:
@@ -104,20 +108,45 @@ def _multipath_paths(
     between the two Macs, best effort."""
     settings = _transport_settings()
     if not settings.multipath or settings.max_links <= 1:
+        logger.info(
+            "Prefill multipath: one connection (multipath=%s, max_links=%d)",
+            settings.multipath,
+            settings.max_links,
+        )
         return ()
     if settings.interfaces:
-        return tuple(
+        paths = tuple(
             (entry["local_ip"], entry["remote_ip"])
             for entry in settings.interfaces[: settings.max_links]
         )
+        logger.info(
+            "Prefill multipath: %d manual link(s) to %s: %s",
+            len(paths),
+            target.name,
+            _link_text(paths),
+        )
+        return paths
     discover = getattr(launcher, "thunderbolt_paths", None)
     if discover is None:
         return ()
     try:
-        return discover(target, limit=settings.max_links)
+        paths = discover(target, limit=settings.max_links)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         logger.warning("Thunderbolt link discovery failed: %s", error)
         return ()
+    if paths:
+        logger.info(
+            "Prefill multipath: %d Thunderbolt link(s) to %s: %s",
+            len(paths),
+            target.name,
+            _link_text(paths),
+        )
+    else:
+        logger.info(
+            "Prefill multipath: no Thunderbolt link to %s verified; one connection",
+            target.name,
+        )
+    return paths
 
 
 def _token_bytes(speeds: dict[str, Any]) -> dict[int, float]:
