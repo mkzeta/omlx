@@ -48,7 +48,7 @@ from omlx.patches.mlx_vlm_minimax_m3_compat import (
 from omlx.patches.mlx_vlm_muse_glimmer_compat import (
     apply_mlx_vlm_muse_glimmer_compat_patch,
 )
-from omlx.prefill_helper import agent, launcher, lending, streaming, wire
+from omlx.prefill_helper import agent, launcher, lending, multipath, streaming, wire
 from omlx.prefill_helper import manager as manager_module
 from omlx.prefill_helper import routes as helper_routes
 from omlx.prefill_helper import worker as worker_module
@@ -226,7 +226,7 @@ TOKEN = b"session-token"
 def _serve(lm, k, *, once=True, adapter=DSV41, memory_limit=0, **hello):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
+    listener.listen(multipath.MAX_LINKS * 2)
     server = HelperServer(
         lm,
         adapter,
@@ -332,10 +332,200 @@ def test_client_notices_a_helper_that_stops_sending():
 
 def test_a_stop_goes_ahead_of_chunks_that_wait_for_the_link():
     server = HelperServer(None, None, 1, TOKEN, {})
-    server._session = worker_module._Session(None)
-    server._session.outbox.put(({"op": "chunk"}, {}))
+    server._session = worker_module._Session()
+    path = worker_module._Path(0, None)
+    server._session.paths.append(path)
+    path.outbox.put(({"op": "chunk"}, {}))
     server.notify_stopped(timeout=0)
-    assert server._session.outbox.get()[0]["op"] == "stopped"
+    assert path.outbox.get()[0]["op"] == "stopped"
+
+
+# ---------------------------------------------------------------------------
+# Multipath: several connections between host and helper.
+# ---------------------------------------------------------------------------
+
+
+def _serve_multipath(lm, k, *, once=True, adapter=DSV41, **hello):
+    """A helper session that takes the host's further connections."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(multipath.MAX_LINKS * 2)
+    server = HelperServer(
+        lm,
+        adapter,
+        k,
+        TOKEN,
+        {"protocol": wire.PROTOCOL, "layers": k, "multipath": True, **hello},
+    )
+    thread = threading.Thread(
+        target=server.serve, args=(listener,), kwargs={"once": once}, daemon=True
+    )
+    thread.start()
+    return listener, thread, server
+
+
+def _session_paths(server, count, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        session = server._session
+        if session is not None and len(session.paths) >= count:
+            return session
+        time.sleep(0.02)
+    raise AssertionError("the helper session never held its connections")
+
+
+def test_multipath_helper_over_a_socket_matches_whole_model():
+    config, k, sizes = tiny(**_ENGRAM), 2, [6, 5, 4, 5, 6, 4, 5, 3]
+    host = _model(config)
+    ids = mx.array(np.random.default_rng(7).integers(3, 60, (1, sum(sizes) + 1)))
+    chunks = _chunks(ids, sizes)
+    nexts = [c.shape[1] for c in chunks[1:]] + [0]
+    reference = host.make_cache()
+    for chunk, nxt in zip(chunks, nexts):
+        host._omlx_prefill(chunk, cache=reference, next_prefill_tokens=nxt)
+
+    listener, thread, server = _serve_multipath(_helper_model(config, k), k)
+    client = HelperClient(
+        "127.0.0.1",
+        listener.getsockname()[1],
+        TOKEN,
+        paths=(("127.0.0.1", "127.0.0.1"),) * 2,
+    )
+    assert client.link_count == 3
+    tokens = np.asarray(ids[0, :-1])
+    feed = DSV41.job_feed(host, None, tokens, sizes, k)
+    job = client.submit(tokens, sizes, feed=feed)
+    cache = host.make_cache()
+    for chunk, nxt in zip(chunks, nexts):
+        part = job.take(timeout=60)
+        DSV41.run_rest(
+            host._omlx_prefill,
+            host,
+            cache,
+            chunk,
+            k,
+            part.boundary,
+            part.state,
+            next_prefill_tokens=nxt,
+        )
+        DSV41.apply_state(cache, k, part.state)
+    assert job.finished
+    # The connections really carried the job between them.
+    session = _session_paths(server, 3, timeout=1)
+    assert sum(path.sent_frames for path in session.paths) > len(sizes)
+    client.close()
+    thread.join(10)
+    listener.close()
+    _assert_same_cache(reference, cache)
+
+
+def test_a_dropped_connection_leaves_the_job_running():
+    config, k, sizes = tiny(**_ENGRAM), 2, [6, 5, 4]
+    listener, thread, server = _serve_multipath(_helper_model(config, k), k)
+    client = HelperClient(
+        "127.0.0.1",
+        listener.getsockname()[1],
+        TOKEN,
+        paths=(("127.0.0.1", "127.0.0.1"),),
+    )
+    assert client.link_count == 2
+    session = _session_paths(server, 2)
+    # The helper's end of the second connection dies; what it would have
+    # carried goes back for the first, and the job runs on.
+    session.paths[1].sock.close()
+    deadline = time.monotonic() + 10
+    while client.link_count > 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    tokens = np.arange(3, 3 + sum(sizes), dtype=np.int32)
+    job = client.submit(tokens, sizes)
+    for _ in sizes:
+        job.take(timeout=60)
+    assert job.finished
+    assert client.alive
+    client.close()
+    thread.join(10)
+    listener.close()
+
+
+def test_inputs_that_arrive_before_their_job_wait_for_it():
+    # The connections deliver out of order, so a job's inputs can reach the
+    # helper ahead of its job frame; they wait until the job does.
+    server = HelperServer(None, None, 1, TOKEN, {})
+    session = worker_module._Session()
+    path = worker_module._Path(0, None)
+    session.paths.append(path)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    path.sock = socket.create_connection(listener.getsockname())
+    peer, _ = listener.accept()
+    listener.close()
+    reader = threading.Thread(target=server._read, args=(session, path), daemon=True)
+    reader.start()
+    try:
+        inputs = (np.arange(3, dtype=np.int32), "int32")
+        wire.send(
+            peer,
+            {"op": "inputs", "job_id": "job-1", "index": 0},
+            {"tokens": inputs},
+        )
+        deadline = time.monotonic() + 5
+        while "job-1" not in session.early and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert session.early["job-1"]["inputs"][0][0] is not None
+        wire.send(
+            peer,
+            {
+                "op": "job",
+                "job_id": "job-1",
+                "chunks": [3],
+                "layers": 1,
+                "feed": True,
+            },
+            {"tokens": (np.arange(3, dtype=np.int32).reshape(1, -1), "int32")},
+        )
+        deadline = time.monotonic() + 5
+        while "job-1" not in session.by_id and time.monotonic() < deadline:
+            time.sleep(0.02)
+        job = session.by_id["job-1"]
+        # The early inputs landed on the job that arrived after them.
+        assert job.inputs[0][0].tolist() == [3, 4, 5]
+        assert session.early == {}
+    finally:
+        peer.close()
+
+
+def test_emit_spreads_frames_over_the_connections_with_fewest_waiting():
+    session = worker_module._Session()
+    p0 = worker_module._Path(0, None)
+    p1 = worker_module._Path(1, None)
+    session.paths.extend([p0, p1])
+    p0.pending = 100
+    worker_module._emit(session, {"op": "chunk"}, None)
+    assert p1.outbox.get()[0]["op"] == "chunk"
+    p0.alive = False
+    worker_module._emit(session, {"op": "done"}, None)
+    assert p1.outbox.qsize() == 1
+
+
+def test_a_dropped_connection_hands_its_frames_to_the_router():
+    session = worker_module._Session()
+    p0 = worker_module._Path(0, None)
+    p1 = worker_module._Path(1, None)
+    session.paths.extend([p0, p1])
+    p1.outbox.put(({"op": "chunk", "index": 1}, None))
+    server = HelperServer(None, None, 1, TOKEN, {})
+    server._drop_path(session, p1, ({"op": "chunk", "index": 0}, None))
+    assert not p1.alive
+    assert session.requeue.qsize() == 2
+    # The other connection lives, so the session does not end.
+    assert not session.closed
+    threading.Thread(target=worker_module._route, args=(session,), daemon=True).start()
+    deadline = time.monotonic() + 5
+    while session.requeue.qsize() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert p0.outbox.qsize() == 2
+    session.requeue.put(None)
 
 
 def test_a_retried_request_cancels_its_old_job():
@@ -1037,6 +1227,7 @@ class _FakeLauncher:
         a8_min_tokens=None,
         activation_fp16=False,
         resident=None,
+        multipath=False,
     ):
         self.launched.append(layers)
         self.resident.append(resident)

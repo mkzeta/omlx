@@ -845,6 +845,37 @@ def verified_thunderbolt_addresses(
     return tuple(addresses)
 
 
+def thunderbolt_link_pairs(
+    source: HostInterfaces,
+    peer: HostInterfaces,
+    *,
+    verify: LinkVerifier | None = None,
+    limit: int = 4,
+) -> tuple[tuple[str, str], ...]:
+    """Every Thunderbolt (source, peer) IPv4 address pair that reaches the peer.
+
+    Two Macs joined by several cables carry one subnet per cable, and each
+    pair is one path a transfer can use. Pairs arrive in the order
+    :func:`shared_link_addresses` ranks them and at most ``limit`` of them;
+    with ``verify`` a pair is only returned when the verifier says the link
+    is up. Cables without a routable IPv4 on both ends carry none.
+    """
+    pairs: list[tuple[str, str]] = []
+    for link in _candidate_links(source, peer):
+        if (
+            link.kind != "thunderbolt"
+            or link.source is None
+            or link.peer is None
+        ):
+            continue
+        if verify is not None and not verify(link)[0]:
+            continue
+        pairs.append((link.source.address, link.peer.address))
+        if len(pairs) >= limit:
+            break
+    return tuple(pairs)
+
+
 def calculate_connections_per_ip(
     thunderbolt_links: int,
     target_connections: int = 4,

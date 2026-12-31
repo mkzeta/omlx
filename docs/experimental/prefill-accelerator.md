@@ -60,6 +60,9 @@ The helper sends each chunk's hidden state and cache rows back, up to about 180 
 
 The Cluster tab's Prefill Accelerator checks report which of these the Macs use.
 
+A pair joined by several Thunderbolt cables can run the data channel over all
+of them at once: see [prefill-accelerator-multipath.md](prefill-accelerator-multipath.md).
+
 ## Setup
 
 1. On both Macs, enable Distributed Inference and restart oMLX, then pair the two Macs in the Cluster tab.

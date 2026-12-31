@@ -38,6 +38,7 @@ from ..cluster.pairing import get_pairing_manager
 from ..cluster.registry import default_devices_path
 from ..exceptions import is_metal_out_of_memory
 from ..oqh import format as oqh_format
+from ..settings import PrefillTransportSettings, get_settings
 from . import agent
 from . import launcher as default_launcher
 from .adapter import StageAdapter, in_mlx_format
@@ -83,6 +84,40 @@ def _load_speeds(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
+
+
+def _transport_settings() -> PrefillTransportSettings:
+    """The prefill transport settings, or the defaults when no settings store
+    is initialized (a test, or a helper started before the server)."""
+    try:
+        return get_settings().prefill_transport
+    except RuntimeError:
+        return PrefillTransportSettings()
+
+
+def _multipath_paths(
+    launcher: Any, target: Any
+) -> tuple[tuple[str, str], ...]:
+    """(local_ip, remote_ip) pairs for the data channel's further
+    connections; empty keeps the channel on its one connection. Manual
+    pairs win; without them the launcher discovers the Thunderbolt links
+    between the two Macs, best effort."""
+    settings = _transport_settings()
+    if not settings.multipath or settings.max_links <= 1:
+        return ()
+    if settings.interfaces:
+        return tuple(
+            (entry["local_ip"], entry["remote_ip"])
+            for entry in settings.interfaces[: settings.max_links]
+        )
+    discover = getattr(launcher, "thunderbolt_paths", None)
+    if discover is None:
+        return ()
+    try:
+        return discover(target, limit=settings.max_links)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        logger.warning("Thunderbolt link discovery failed: %s", error)
+        return ()
 
 
 def _token_bytes(speeds: dict[str, Any]) -> dict[int, float]:
@@ -697,6 +732,7 @@ class FilePrep:
                 warm_tokens=launch["warm_tokens"],
                 a8_min_tokens=launch["a8_min_tokens"],
                 activation_fp16=launch["activation_fp16"],
+                multipath=bool(_multipath_paths(self.launcher, target)),
             )
             with self._lock:
                 if not self._cancel.is_set():
@@ -1015,10 +1051,12 @@ class PrefillHelperManager:
         as_is = self.a8_min_tokens is None and not self.activation_fp16
         if adopted is not None:
             target, info, streamed, process, placements = adopted
+            paths = _multipath_paths(launcher, target)
         else:
             target, info = _reach(
                 launcher, self.node_id, self._report, self.adapter, self.model_path
             )
+            paths = _multipath_paths(launcher, target)
             info["most_layers"], self._most_layers = self._most_layers, None
             where = launcher, target, info, self.adapter, self.model_path
             placements = _place(*where, self.fixed_layers, saved, as_is)
@@ -1045,9 +1083,10 @@ class PrefillHelperManager:
                 warm_tokens=self.chunk_tokens,
                 a8_min_tokens=self.a8_min_tokens,
                 activation_fp16=self.activation_fp16,
+                multipath=bool(paths),
             )
         try:
-            client = self.connect(target.address, process.port, process.token)
+            client = self.connect(target.address, process.port, process.token, paths=paths)
         except Exception:
             process.stop()
             raise
@@ -1089,6 +1128,7 @@ class PrefillHelperManager:
             device=info.get("device"),
             memory=info.get("memory"),
             on_battery=bool(info.get("on_battery")),
+            links=client.link_count,
         )
         if streams and self.fixed_layers is None and streamed not in placements[1:]:
             self._copy = _Copy(self.adapter.memory_plan(self.model_path), info)

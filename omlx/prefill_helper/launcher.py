@@ -37,6 +37,7 @@ from ..cluster.transport import (
     link_warnings,
     probe_host_interfaces,
     shared_link_addresses,
+    thunderbolt_link_pairs,
 )
 from .adapter import StageAdapter
 from .worker import READY_PREFIX
@@ -182,6 +183,35 @@ def thunderbolt_link_local(
                 continue
             return f"{address}%{interface}", f"{address}%{peer_interface}"
     return None
+
+
+def thunderbolt_paths(
+    target: HelperTarget,
+    *,
+    limit: int = 4,
+) -> tuple[tuple[str, str], ...]:
+    """Verified (this Mac, helper) Thunderbolt IPv4 pairs between the two Macs.
+
+    Discovery is best effort for the data channel's further connections: a
+    probe that fails yields no pair and the channel stays on its one
+    connection. The pair the target already answers on carries no extra
+    connection; path 0 covers it.
+    """
+    local = probe_host_interfaces("localhost")
+    peer = probe_host_interfaces(target.ssh_target)
+
+    def verify(link) -> tuple[bool, str]:
+        try:
+            with socket.create_connection((link.peer.address, _SSH_PORT), timeout=1.5):
+                return True, "open"
+        except OSError as error:
+            return False, str(error)
+
+    return tuple(
+        pair
+        for pair in thunderbolt_link_pairs(local, peer, verify=verify, limit=limit + 1)
+        if pair[1] != target.address
+    )[:limit]
 
 
 def _link_speed(
@@ -460,8 +490,13 @@ def launch(
     a8_min_tokens: int | None = None,
     activation_fp16: bool = False,
     resident: int | None = None,
+    multipath: bool = False,
 ) -> HelperProcess:
-    """Start the helper and wait until it has loaded and warmed its layers."""
+    """Start the helper and wait until it has loaded and warmed its layers.
+
+    With ``multipath`` the helper listens on every interface and takes the
+    host's further connections, one per Thunderbolt cable between the Macs.
+    """
     token = secrets.token_hex(32).encode()
     arguments = (
         "-m",
@@ -479,6 +514,8 @@ def launch(
         "--host-name",
         host_name,
     )
+    if multipath:
+        arguments += ("--multipath",)
     if a8_min_tokens is not None:
         arguments += ("--a8-min-tokens", str(a8_min_tokens))
     if activation_fp16:

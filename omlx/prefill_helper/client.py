@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """This Mac's side of a prefill helper connection.
 
-A receiver thread fills numpy buffers; MLX arrays are made on the caller's
+One or several authenticated connections carry the frames (see
+:mod:`omlx.prefill_helper.multipath`); a job's chunks reach the scheduler in
+the helper's order even when the connections deliver them out of order. A
+receiver thread fills numpy buffers; MLX arrays are made on the caller's
 thread when a chunk is taken. Taking a chunk acknowledges it, which lets the
 helper compute the next group. A job with a feed has a thread that sends each
 chunk's host inputs one step ahead of what the helper may compute. While any
@@ -14,18 +17,21 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
 import math
 import queue
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import mlx.core as mx
 import numpy as np
 
-from . import wire
+from . import multipath, wire
+
+logger = logging.getLogger(__name__)
 
 _KEEP_WARM_SECONDS = 0.5
 # Smaller frames sit in the socket buffers; their time says little of the link.
@@ -147,9 +153,23 @@ class HelperJob:
 
 
 class HelperClient:
-    """One authenticated connection to a running helper."""
+    """One or several authenticated connections to a running helper.
 
-    def __init__(self, host: str, port: int, token: bytes, *, timeout: float = 10.0):
+    ``paths`` are further (local_ip, remote_ip) pairs for the Thunderbolt
+    links between the two Macs; they join the data channel when the helper
+    reports multipath, and the channel runs on its one connection without
+    them.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        token: bytes,
+        *,
+        timeout: float = 10.0,
+        paths: Sequence[tuple[str, str]] = (),
+    ):
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
             wire.tune(sock)
@@ -161,11 +181,12 @@ class HelperClient:
             sock.close()
             raise
         sock.settimeout(None)
-        self.sock, self.info = sock, meta
+        self.info = meta
         self._jobs: dict[str, HelperJob] = {}
         self._ids = itertools.count()
         self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        self._orders_lock = threading.Lock()
+        self._orders: dict[str, multipath.JobOrder] = {}
         self._open = threading.Event()
         self.alive = True
         self.stopped_by_helper = False
@@ -175,12 +196,29 @@ class HelperClient:
         # Measured on received chunks: the link's bytes per second, and the
         # bytes per prompt token of the boundary (key -1) and each layer's
         # state. The split treats the link as one more stage.
-        self.link_bps: float | None = None
+        self._rates: dict[int, float] = {}
         self.token_bytes: dict[int, float] = {}
         # Last frame from the helper, or the last job sent to it.
         self.heard = time.monotonic()
-        threading.Thread(target=self._receive, daemon=True).start()
+        self._pool = multipath.PathPool(token, timeout=timeout)
+        self._pool.on_frame = self._on_frame
+        self._pool.on_lost = self._on_lost
+        self._pool.on_dead = self._on_dead
+        self._pool.adopt("", host, port, sock)
+        if paths and meta.get("multipath"):
+            for local_ip, remote_ip in paths[: multipath.MAX_LINKS - 1]:
+                self._pool.connect(local_ip, remote_ip, port)
         threading.Thread(target=self._keep_warm, daemon=True).start()
+
+    @property
+    def link_bps(self) -> float | None:
+        """Bytes per second the connections together carry, from the chunks
+        received on each of them."""
+        return sum(self._rates.values()) if self._rates else None
+
+    @property
+    def link_count(self) -> int:
+        return self._pool.link_count()
 
     def submit(
         self,
@@ -228,41 +266,56 @@ class HelperClient:
             with contextlib.suppress(HelperError):
                 self._send({"op": "bye"})
         self._fail("prefill helper connection closed")
-        with contextlib.suppress(OSError):
-            self.sock.close()
+        self._pool.close()
 
     def _send(self, meta: dict, arrays: dict | None = None) -> None:
         try:
-            with self._send_lock:
-                wire.send(self.sock, meta, arrays)
-        except OSError as error:
+            self._pool.send(meta, arrays)
+        except (multipath.PoolError, OSError) as error:
             self._fail(f"prefill helper connection lost: {error}")
             raise HelperError("prefill helper connection lost") from error
 
-    def _receive(self) -> None:
-        try:
-            while True:
-                meta, specs = wire.recv_header(self.sock)
-                began = time.perf_counter()
-                arrays = wire.recv_arrays(self.sock, specs)
-                if meta.get("op") == "chunk":
-                    self._measure(meta, arrays, time.perf_counter() - began)
-                self.heard = time.monotonic()
-                if meta.get("op") == "stopped":
-                    self.stopped_by_helper = True
-                    self.replaced_on_helper = bool(meta.get("replaced"))
-                    self._fail("stopped on the helper Mac")
-                    return
-                if meta.get("op") == "error" and meta.get("out_of_memory"):
-                    self.out_of_memory = True
-                with self._lock:
-                    job = self._jobs.get(meta.get("job_id", ""))
-                if job is not None:
-                    job._deliver(meta, arrays)
-        except (OSError, ValueError, wire.ProtocolError) as error:
-            self._fail(f"prefill helper connection lost: {error}")
+    def _on_frame(
+        self, path: int, meta: dict, arrays: dict, seconds: float
+    ) -> None:
+        op = meta.get("op")
+        if op == "hello":
+            return  # taken in __init__
+        if op == "stopped":
+            self.stopped_by_helper = True
+            self.replaced_on_helper = bool(meta.get("replaced"))
+            self._fail("stopped on the helper Mac")
+            return
+        self.heard = time.monotonic()
+        if op == "error" and meta.get("out_of_memory"):
+            self.out_of_memory = True
+        if op == "chunk":
+            self._measure(meta, arrays, path, seconds)
+        job_id = meta.get("job_id", "")
+        with self._lock:
+            job = self._jobs.get(job_id)
+        if job is None:
+            return
+        with self._orders_lock:
+            order = self._orders.get(job_id)
+            if order is None:
+                order = self._orders[job_id] = multipath.JobOrder()
+        order.offer(meta, arrays, job._deliver)
 
-    def _measure(self, meta: dict, arrays: dict, seconds: float) -> None:
+    def _on_lost(self, path: int, reason: str) -> None:
+        logger.warning(
+            "Prefill helper link %d dropped (%s); %d left",
+            path,
+            reason,
+            self._pool.link_count(),
+        )
+
+    def _on_dead(self, reason: str) -> None:
+        self._fail(f"prefill helper connection lost: {reason}")
+
+    def _measure(
+        self, meta: dict, arrays: dict, path: int, seconds: float
+    ) -> None:
         sizes: dict[int, int] = {}
         for name, (data, _) in arrays.items():
             # State arrays are named "s:{layer}.{slot}".
@@ -272,11 +325,9 @@ class HelperClient:
         total = sum(sizes.values())
         if total >= _LINK_FRAME_BYTES and seconds > 0:
             rate = total / seconds
-            self.link_bps = (
-                rate
-                if self.link_bps is None
-                else _EWMA * rate + (1 - _EWMA) * self.link_bps
-            )
+            # Each connection is measured on the frames it carries; the link
+            # as a whole carries the sum of what they deliver together.
+            self._rates[path] = _EWMA * rate + (1 - _EWMA) * self._rates.get(path, 0.0)
         tokens = int(meta.get("size") or 0)
         if tokens >= _LINK_TOKENS:
             # A job sends only the layers it used; keep what the others cost.
@@ -298,6 +349,8 @@ class HelperClient:
             self._jobs.pop(job.job_id, None)
             if not self._jobs:
                 self._open.clear()
+        with self._orders_lock:
+            self._orders.pop(job.job_id, None)
 
     def _keep_warm(self) -> None:
         stream = mx.new_stream(mx.gpu)

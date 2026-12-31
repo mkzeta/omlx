@@ -827,6 +827,45 @@ class NetworkSettings:
 
 
 @dataclass
+class PrefillTransportSettings:
+    """How the Prefill Accelerator's data channel reaches the helper Mac."""
+
+    # Spread the data channel over the Thunderbolt links between the two Macs.
+    multipath: bool = True
+    # Most connections the data channel may open, one per Thunderbolt cable.
+    max_links: int = 4
+    # Manual (local_ip, remote_ip) pairs of the links to use; empty discovers
+    # the Thunderbolt links between the two Macs.
+    interfaces: list[dict[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "multipath": self.multipath,
+            "max_links": self.max_links,
+            "interfaces": self.interfaces,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PrefillTransportSettings":
+        """Create from dictionary."""
+        interfaces = [
+            entry
+            for entry in data.get("interfaces") or []
+            if isinstance(entry, dict) and entry.get("local_ip") and entry.get("remote_ip")
+        ]
+        try:
+            max_links = int(data.get("max_links", 4))
+        except (TypeError, ValueError):
+            max_links = 4
+        return cls(
+            multipath=bool(data.get("multipath", True)),
+            max_links=max(1, min(max_links, 4)),
+            interfaces=interfaces,
+        )
+
+
+@dataclass
 class TLSSettings:
     """HTTPS listener configuration. Paths point at PEM files."""
 
@@ -1210,6 +1249,9 @@ class GlobalSettings:
     huggingface: HuggingFaceSettings = field(default_factory=HuggingFaceSettings)
     modelscope: ModelScopeSettings = field(default_factory=ModelScopeSettings)
     network: NetworkSettings = field(default_factory=NetworkSettings)
+    prefill_transport: PrefillTransportSettings = field(
+        default_factory=PrefillTransportSettings
+    )
     tls: TLSSettings = field(default_factory=TLSSettings)
     sampling: SamplingSettings = field(default_factory=SamplingSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
@@ -1303,6 +1345,10 @@ class GlobalSettings:
                 self.modelscope = ModelScopeSettings.from_dict(data["modelscope"])
             if "network" in data:
                 self.network = NetworkSettings.from_dict(data["network"])
+            if "prefill_transport" in data:
+                self.prefill_transport = PrefillTransportSettings.from_dict(
+                    data["prefill_transport"]
+                )
             if "tls" in data:
                 self.tls = TLSSettings.from_dict(data["tls"])
             if "sampling" in data:
@@ -1700,6 +1746,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "prefill_transport": self.prefill_transport.to_dict(),
             "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),
@@ -2189,6 +2236,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "prefill_transport": self.prefill_transport.to_dict(),
             "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),

@@ -650,12 +650,14 @@ def launch(
     a8_min_tokens: int | None = None,
     activation_fp16: bool = False,
     resident: int | None = None,
+    multipath: bool = False,
 ) -> AgentProcess:
     """Start a session and wait until the helper loaded and warmed its layers.
 
-    ``a8_min_tokens`` and ``activation_fp16`` have no meaning on a helper
-    daemon and are not sent. With ``resident`` the helper may hold layers that
-    do not fit on its GPUs; it picks those that stay there itself.
+    ``a8_min_tokens``, ``activation_fp16`` and ``multipath`` have no meaning on
+    a helper daemon and are not sent: the daemon serves its data channel on one
+    connection. With ``resident`` the helper may hold layers that do not fit on
+    its GPUs; it picks those that stay there itself.
     """
     adapter = adapter_for(model_type)
     session = secrets.token_bytes(16)

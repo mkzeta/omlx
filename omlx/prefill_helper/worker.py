@@ -3,12 +3,19 @@
 
 Started over SSH by the host (``python -m omlx.prefill_helper.worker``). It
 loads its layers, warms the kernels at the chunk size, prints a ready line and
-then serves one authenticated connection at a time. Jobs run in arrival order.
-Each job streams one frame per chunk and stays at most ``WINDOW`` frames ahead
-of the host's acknowledgements, so a slow host never piles chunks in memory.
-A job that takes host inputs (``feed``) also waits for each chunk's inputs.
-A job may ask for groups of chunks that run together, layer by layer; the next
-group then starts once the host has taken all chunks before the last group.
+then serves one host at a time over one or several connections. Jobs run in
+arrival order. Each job streams one frame per chunk and stays at most
+``WINDOW`` frames ahead of the host's acknowledgements, so a slow host never
+piles chunks in memory. A job that takes host inputs (``feed``) also waits for
+each chunk's inputs. A job may ask for groups of chunks that run together,
+layer by layer; the next group then starts once the host has taken all chunks
+before the last group.
+
+The host may hold several connections at once, one per Thunderbolt cable
+between the two Macs: it opens them with a ``join`` while the session runs.
+Frames go out on the connection with the fewest bytes waiting, so a faster
+cable carries more; a connection that drops hands its frames back for the
+others, and the session ends with its last one.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ import psutil
 from .. import __version__
 from ..exceptions import is_metal_out_of_memory
 from ..utils.model_loading import cast_bf16_params_to_fp16
-from . import wire
+from . import multipath, wire
 from .adapter import Capture
 from .adapters import adapter_for
 from .lending import active_lending, active_marker_path
@@ -64,18 +71,74 @@ class _Job:
     inputs: dict[int, dict] = field(default_factory=dict)
     acked: int = -1
     cancelled: bool = False
+    # Chunk frames this job put on the connections; the terminal frame that
+    # follows says ``before`` so the host knows when the job is complete.
+    sent: int = 0
+
+
+@dataclass
+class _Path:
+    """One connection of a session: its socket and the frames waiting on it."""
+
+    index: int
+    sock: socket.socket
+    outbox: queue.Queue = field(default_factory=queue.Queue)
+    # Bytes waiting in this outbox, under the session's send lock.
+    pending: int = 0
+    sent_frames: int = 0
+    alive: bool = True
+    sender: threading.Thread | None = None
 
 
 @dataclass
 class _Session:
-    """One host connection: jobs queued by the reader, frames for the sender."""
+    """One host: the connections it holds, jobs queued by the readers, and
+    the frames a dropped connection could not send."""
 
-    sock: socket.socket
+    paths: list[_Path] = field(default_factory=list)
     jobs: deque = field(default_factory=deque)
     by_id: dict = field(default_factory=dict)
-    outbox: queue.Queue = field(default_factory=queue.Queue)
+    # Frames that reached a connection before the job they belong to. The
+    # connections deliver out of order, so a job's inputs can arrive ahead of
+    # its job frame; they wait here until the job does.
+    early: dict[str, dict] = field(default_factory=dict)
+    requeue: queue.Queue = field(default_factory=queue.Queue)
     changed: threading.Condition = field(default_factory=threading.Condition)
+    send_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
+
+    def add_path(self, index: int, sock: socket.socket) -> _Path:
+        path = _Path(index, sock)
+        self.paths.append(path)
+        return path
+
+
+def _emit(session: _Session, meta: dict, arrays: dict | None) -> None:
+    """Queue one frame for the sender threads, on the connection with the fewest
+    bytes waiting. With no connection up the frame waits in ``requeue``."""
+    size = sum(data.nbytes for data, _ in (arrays or {}).values())
+    with session.send_lock:
+        alive = [path for path in session.paths if path.alive]
+        at = multipath.freest([path.pending for path in alive])
+        if at is None:
+            session.requeue.put((meta, arrays))
+            return
+        path = alive[at]
+        path.pending += size
+        path.outbox.put((meta, arrays))
+
+
+def _route(session: _Session) -> None:
+    """Re-home the frames a dropped connection could not send."""
+    while True:
+        try:
+            item = session.requeue.get(timeout=0.25)
+        except queue.Empty:
+            continue
+        if item is None:
+            return
+        if not session.closed:
+            _emit(session, *item)
 
 
 class HelperServer:
@@ -105,18 +168,28 @@ class HelperServer:
         session = self._session
         if session is None or session.closed:
             return
+        path = next((p for p in session.paths if p.alive), None)
+        if path is None:
+            return
         sent = threading.Event()
         with contextlib.suppress(queue.Empty):
             while True:
-                session.outbox.get_nowait()
-        session.outbox.put(({"op": "stopped", "replaced": replaced}, None))
-        session.outbox.put(("flush", sent))
+                item = path.outbox.get_nowait()
+                if item is not None and item[0] == "flush":
+                    item[1].set()
+        path.outbox.put(({"op": "stopped", "replaced": replaced}, None))
+        path.outbox.put(("flush", sent))
         sent.wait(timeout)
 
     def serve(self, listener: socket.socket, *, once: bool = False) -> None:
+        # A short timeout lets the accept loops notice a closed listener and,
+        # in the session's join loop, that its session ended.
+        listener.settimeout(1.0)
         while True:
             try:
                 sock, _ = listener.accept()
+            except (TimeoutError, socket.timeout):
+                continue
             except OSError:
                 return
             try:
@@ -125,18 +198,23 @@ class HelperServer:
             except (OSError, wire.ProtocolError):
                 sock.close()
                 continue
-            self._serve_session(_Session(sock))
+            self._serve_session(sock, listener)
             if once:
                 return
 
-    def _serve_session(self, session: _Session) -> None:
+    def _serve_session(self, first: socket.socket, listener: socket.socket) -> None:
+        session = _Session()
         self._session = session
+        path = session.add_path(0, first)
         stop_warm = _keep_gpu_warm()
-        reader = threading.Thread(target=self._read, args=(session,), daemon=True)
-        sender = threading.Thread(target=self._send, args=(session,), daemon=True)
-        reader.start()
-        sender.start()
-        session.outbox.put(({"op": "hello", **self.info}, None))
+        joining = threading.Thread(
+            target=self._accept_joins, args=(session, listener), daemon=True
+        )
+        routing = threading.Thread(target=_route, args=(session,), daemon=True)
+        joining.start()
+        routing.start()
+        self._start_path(session, path)
+        path.outbox.put(({"op": "hello", **self.info}, None))
         try:
             while True:
                 job = self._next_job(session)
@@ -145,72 +223,165 @@ class HelperServer:
                 self._run_job(session, job)
         finally:
             stop_warm()
-            session.outbox.put(None)
-            sender.join(timeout=30)
-            session.sock.close()
+            session.closed = True
+            for other in session.paths:
+                other.outbox.put(None)
+            session.requeue.put(None)
+            joining.join(timeout=2)
+            for other in session.paths:
+                with contextlib.suppress(OSError):
+                    other.sock.shutdown(socket.SHUT_RDWR)
+                other.sock.close()
+            if path.sender is not None:
+                path.sender.join(timeout=10)
             self.state = "idle"
 
-    def _read(self, session: _Session) -> None:
+    def _accept_joins(self, session: _Session, listener: socket.socket) -> None:
+        """Take the host's further connections while this session runs."""
+        while not session.closed:
+            try:
+                sock, _ = listener.accept()
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                return
+            if session.closed:
+                sock.close()
+                return
+            try:
+                wire.authenticate(sock, self.token, server=True)
+                sock.settimeout(multipath.JOIN_TIMEOUT_S)
+                meta, _ = wire.recv(sock)
+                sock.settimeout(None)
+                if (
+                    meta.get("op") != "join"
+                    or len(session.paths) >= multipath.MAX_LINKS
+                ):
+                    sock.close()
+                    continue
+                path = session.add_path(len(session.paths), sock)
+                self._start_path(session, path)
+                wire.send(sock, {"op": "joined", "index": path.index})
+            except (OSError, ValueError, wire.ProtocolError):
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+    def _start_path(self, session: _Session, path: _Path) -> None:
+        threading.Thread(
+            target=self._read, args=(session, path), daemon=True
+        ).start()
+        path.sender = threading.Thread(
+            target=self._send, args=(session, path), daemon=True
+        )
+        path.sender.start()
+
+    def _read(self, session: _Session, path: _Path) -> None:
         try:
             while True:
-                meta, arrays = wire.recv(session.sock)
+                meta, arrays = wire.recv(path.sock)
                 op = meta.get("op")
                 with session.changed:
                     if op == "job":
-                        prefix = {
-                            name[2:]: wire.from_host(*value)
-                            for name, value in arrays.items()
-                            if name.startswith("p:")
-                        }
-                        job = _Job(
-                            meta["job_id"],
-                            arrays["tokens"][0].reshape(-1),
-                            [int(n) for n in meta["chunks"]],
-                            min(int(meta.get("layers", self.k)), self.k),
-                            prefix or None,
-                            bool(meta.get("feed")),
-                            meta.get("capture"),
-                            int(meta.get("group", 1)),
-                        )
-                        session.jobs.append(job)
-                        session.by_id[job.job_id] = job
+                        job_id = meta["job_id"]
+                        # A frame a dropped connection resends must not run
+                        # the job twice.
+                        if job_id not in session.by_id:
+                            prefix = {
+                                name[2:]: wire.from_host(*value)
+                                for name, value in arrays.items()
+                                if name.startswith("p:")
+                            }
+                            job = _Job(
+                                job_id,
+                                arrays["tokens"][0].reshape(-1),
+                                [int(n) for n in meta["chunks"]],
+                                min(int(meta.get("layers", self.k)), self.k),
+                                prefix or None,
+                                bool(meta.get("feed")),
+                                meta.get("capture"),
+                                int(meta.get("group", 1)),
+                            )
+                            early = session.early.pop(job_id, None)
+                            if early is not None:
+                                job.inputs.update(early.get("inputs", {}))
+                                job.acked = early.get("acked", -1)
+                                job.cancelled = early.get("cancelled", False)
+                            session.jobs.append(job)
+                            session.by_id[job_id] = job
                     elif op == "inputs":
                         job = session.by_id.get(meta["job_id"])
                         if job is not None:
                             job.inputs[int(meta["index"])] = arrays
+                        else:
+                            session.early.setdefault(meta["job_id"], {}).setdefault(
+                                "inputs", {}
+                            )[int(meta["index"])] = arrays
                     elif op == "ack":
                         job = session.by_id.get(meta["job_id"])
                         if job is not None:
                             job.acked = max(job.acked, int(meta["index"]))
+                        else:
+                            early = session.early.setdefault(meta["job_id"], {})
+                            early["acked"] = max(
+                                early.get("acked", -1), int(meta["index"])
+                            )
                     elif op == "cancel":
                         job = session.by_id.get(meta["job_id"])
                         if job is not None:
                             job.cancelled = True
+                        else:
+                            session.early.setdefault(meta["job_id"], {})[
+                                "cancelled"
+                            ] = True
                     elif op == "bye":
                         break
                     session.changed.notify_all()
         except (OSError, ValueError, wire.ProtocolError):
             pass
         finally:
+            path.alive = False
             with session.changed:
-                session.closed = True
+                if not any(other.alive for other in session.paths):
+                    session.closed = True
                 session.changed.notify_all()
 
-    def _send(self, session: _Session) -> None:
+    def _send(self, session: _Session, path: _Path) -> None:
         while True:
-            item = session.outbox.get()
+            item = path.outbox.get()
             if item is None:
                 return
             if item[0] == "flush":
                 item[1].set()
                 continue
+            meta, arrays = item
             try:
-                wire.send(session.sock, *item)
+                wire.send(path.sock, meta, arrays)
             except OSError:
-                with session.changed:
-                    session.closed = True
-                    session.changed.notify_all()
+                self._drop_path(session, path, item)
                 return
+            path.sent_frames += 1
+            size = sum(data.nbytes for data, _ in (arrays or {}).values())
+            with session.send_lock:
+                path.pending -= size
+
+    def _drop_path(self, session: _Session, path: _Path, failed: tuple) -> None:
+        """A connection died mid-frame: what it still holds goes back for the
+        connections that are up, and the session ends with its last one."""
+        path.alive = False
+        with session.send_lock:
+            while True:
+                try:
+                    item = path.outbox.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None and item[0] != "flush":
+                    session.requeue.put(item)
+            session.requeue.put(failed)
+            ended = not any(other.alive for other in session.paths)
+        with session.changed:
+            if ended:
+                session.closed = True
+            session.changed.notify_all()
 
     def _next_job(self, session: _Session) -> _Job | None:
         with session.changed:
@@ -230,10 +401,15 @@ class HelperServer:
                 cache = self.lm.make_cache()
                 self._run_chunks(session, job, cache)
         except Exception as error:  # reported to the host, which prefills locally
-            meta = {"op": "error", "job_id": job.job_id, "error": repr(error)}
+            meta = {
+                "op": "error",
+                "job_id": job.job_id,
+                "error": repr(error),
+                "before": job.sent,
+            }
             if isinstance(error, _OutOfMemoryError) or is_metal_out_of_memory(error):
                 meta["out_of_memory"] = True
-            session.outbox.put((meta, None))
+            _emit(session, meta, None)
         finally:
             session.by_id.pop(job.job_id, None)
             del cache
@@ -254,7 +430,9 @@ class HelperServer:
                 if job.cancelled or session.closed:
                     return
             self._compute(session, job, cache, group)
-        session.outbox.put(({"op": "done", "job_id": job.job_id}, None))
+        _emit(
+            session, {"op": "done", "job_id": job.job_id, "before": job.sent}, None
+        )
 
     def _compute(self, session: _Session, job: _Job, cache: list, group: range) -> None:
         sizes = [job.chunks[i] for i in group]
@@ -293,19 +471,19 @@ class HelperServer:
                 boundary.update({f"cap.{i}": v for i, v in capture.out.items()})
             arrays = {f"b:{n}": wire.to_host(v) for n, v in boundary.items()}
             arrays.update({f"s:{n}": wire.to_host(v) for n, v in state.items()})
-            session.outbox.put(
-                (
-                    {
-                        "op": "chunk",
-                        "job_id": job.job_id,
-                        "index": index,
-                        "start": start,
-                        "size": size,
-                        "seconds": elapsed * size / sum(sizes),
-                    },
-                    arrays,
-                )
+            _emit(
+                session,
+                {
+                    "op": "chunk",
+                    "job_id": job.job_id,
+                    "index": index,
+                    "start": start,
+                    "size": size,
+                    "seconds": elapsed * size / sum(sizes),
+                },
+                arrays,
             )
+            job.sent += 1
 
 
 def _keep_gpu_warm():
@@ -370,6 +548,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--a8-min-tokens", type=int)
     parser.add_argument("--activation-fp16", action="store_true")
     parser.add_argument("--resident", type=int)
+    parser.add_argument(
+        "--multipath",
+        action="store_true",
+        help="accept the host's further connections on every interface",
+    )
     args = parser.parse_args(argv)
     # The session token arrives on stdin so it never shows up in ps.
     token = sys.stdin.readline().strip().encode()
@@ -406,14 +589,19 @@ def main(argv: list[str] | None = None) -> int:
         warm_seconds -= stream.waited
     mx.clear_cache()
 
-    # getaddrinfo keeps the interface scope of a link-local address.
-    family, _, _, _, address = socket.getaddrinfo(
-        args.bind, args.port, type=socket.SOCK_STREAM
-    )[0]
+    # getaddrinfo keeps the interface scope of a link-local address. With
+    # multipath the host reaches one address per Thunderbolt cable, so the
+    # listener takes them all.
+    if args.multipath:
+        family, address = socket.AF_INET, ("0.0.0.0", args.port)
+    else:
+        family, _, _, _, address = socket.getaddrinfo(
+            args.bind, args.port, type=socket.SOCK_STREAM
+        )[0]
     listener = socket.socket(family)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(address)
-    listener.listen(1)
+    listener.listen(multipath.MAX_LINKS * 2)
     port = listener.getsockname()[1]
     hello = {
         "protocol": wire.PROTOCOL,
@@ -426,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
         "active_gib": mx.get_active_memory() / 2**30,
         "device": info.get("device_name", ""),
         "start_seconds": time.time() - psutil.Process().create_time(),
+        "multipath": bool(args.multipath),
     }
     marker = _write_marker(
         {
