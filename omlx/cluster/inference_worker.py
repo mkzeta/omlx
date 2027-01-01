@@ -1412,6 +1412,11 @@ def run_worker(args: argparse.Namespace) -> int:
         apply_mlx_lm_pipeline_index_patch,
     )
     from omlx.utils.model_loading import maybe_apply_pre_load_patches
+    from omlx.utils.network import patch_http_server_bind_no_getfqdn
+
+    # The stdlib server_bind resolves a reverse DNS name before listen();
+    # a slow resolver there made rank zero miss the listener deadline.
+    patch_http_server_bind_no_getfqdn()
 
     # The model is intentionally loaded before the HTTP server is started so
     # readiness can validate resident weights. Keep that eager load and

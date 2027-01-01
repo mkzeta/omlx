@@ -225,6 +225,30 @@ def _fqdn() -> str | None:
     return result[0] if result else None
 
 
+def patch_http_server_bind_no_getfqdn() -> None:
+    """Serve without the stdlib's blocking ``getfqdn`` in ``server_bind``.
+
+    ``http.server.HTTPServer.server_bind`` resolves a reverse DNS name
+    (``socket.getfqdn(host)``) before ``listen()`` runs. With a slow or
+    broken resolver that lookup can block for many seconds under load --
+    cluster rank zero then missed the supervisor's listener deadline and
+    the deployment died with a TimeoutError before the port ever listened.
+    The computed field (``server_name``) is cosmetic; use the bind address
+    instead. Idempotent; intended for processes that own their HTTP server
+    (e.g. cluster inference workers) and call it before serving.
+    """
+    import http.server
+    import socketserver
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+    http.server.HTTPServer.server_bind = server_bind
+
+
 def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
