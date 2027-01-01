@@ -409,6 +409,30 @@ def test_rank_exit_detail_includes_remote_rank_output_from_stdout():
     assert launch._EVENT_PREFIX not in detail
 
 
+def test_listener_timeout_detail_includes_captured_rank_output():
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(), preflight=False, load_timeout=0.05
+    )
+    supervisor.process = SimpleNamespace(poll=lambda: None)
+    supervisor.port, _ = _available_launch_ports(_deployment())
+    supervisor._drain(
+        io.StringIO(
+            f'{launch._EVENT_PREFIX}{{"type":"rank_ready","rank":1}}\n'
+            "RuntimeError: CUDA driver version is insufficient\n"
+        ),
+        supervisor._stdout,
+        True,
+    )
+
+    with pytest.raises(TimeoutError) as excinfo:
+        supervisor._wait_for_listener()
+
+    detail = str(excinfo.value)
+    assert "rank-zero inference endpoint did not start listening" in detail
+    assert "RuntimeError: CUDA driver version is insufficient" in detail
+    assert launch._EVENT_PREFIX not in detail
+
+
 def test_supervisor_prefers_rank_marker_over_mlx_cleanup_traceback(monkeypatch):
     supervisor = launch.DistributedJobSupervisor(_deployment(), preflight=False)
     supervisor._stderr.append(

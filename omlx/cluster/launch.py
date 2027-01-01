@@ -2704,6 +2704,7 @@ class DistributedJobSupervisor:
                     raise TimeoutError(
                         f"distributed model did not load within "
                         f"{self.load_timeout:.1f}s"
+                        f"{self._timeout_suffix()}"
                     )
                 self._condition.wait(timeout=min(remaining, 0.5))
 
@@ -2753,7 +2754,10 @@ class DistributedJobSupervisor:
                     return
             except OSError:
                 time.sleep(0.05)
-        raise TimeoutError("rank-zero inference endpoint did not start listening")
+        raise TimeoutError(
+            "rank-zero inference endpoint did not start listening"
+            f"{self._timeout_suffix()}"
+        )
 
     def stop(self, *, local_only: bool = False) -> None:
         if local_only:
@@ -3192,6 +3196,15 @@ class DistributedJobSupervisor:
             if lines:
                 detail += "\n" + "\n".join(lines)
         return detail
+
+    def _timeout_suffix(self) -> str:
+        stdout = [
+            line for line in self._stdout if not line.startswith(_EVENT_PREFIX)
+        ]
+        lines = tuple(self._stderr)[-20:] + tuple(stdout[-20:])
+        if not lines:
+            return ""
+        return "; captured launcher output:\n" + "\n".join(lines)
 
     def status(self) -> DistributedJobStatus:
         process = self.process
