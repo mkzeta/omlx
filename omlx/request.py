@@ -346,6 +346,9 @@ class Request:
     )
     prefill_offload_pauses: int = 0  # Pauses that released MoE offload slots
     packed_prefill_excluded: bool = False  # Retries alone after a failed pack
+    # Set by the scheduler when async prefill admits this request past the
+    # decode cap; a finished async prefill waits in the prepared queue.
+    _async_prefill_admit: bool = False
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None

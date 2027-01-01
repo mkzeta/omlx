@@ -2349,6 +2349,15 @@
                     prefill_helper_supported: model?.prefill_helper_supported === true,
                     prefill_helper_node_id: s.prefill_helper_node_id || '',
                     prefill_helper_layers: s.prefill_helper_layers ? String(s.prefill_helper_layers) : '',
+                    async_prefill_enabled: s.async_prefill_enabled === true,
+                    async_prefill_max_inflight: s.async_prefill_max_inflight ?? 2,
+                    async_prefill_max_queue: s.async_prefill_max_queue ?? 4,
+                    async_prefill_max_prepared: s.async_prefill_max_prepared ?? 4,
+                    async_prefill_max_prepared_gib: s.async_prefill_max_prepared_bytes
+                        ? Math.round((s.async_prefill_max_prepared_bytes / 2 ** 30) * 10) / 10
+                        : 0,
+                    async_prefill_prefill_first: s.async_prefill_prefill_first === true,
+                    async_prefill_backpressure: s.async_prefill_backpressure !== false,
                     // Unset means on; only a saved false is off.
                     deepseek_v41_ced_prefill_enabled:
                         s.deepseek_v41_ced_prefill_enabled !== false,
@@ -3708,6 +3717,21 @@
                     prefill_helper_layers: ms.prefill_helper_node_id && ms.prefill_helper_layers
                         ? parseInt(ms.prefill_helper_layers, 10)
                         : null,
+                    async_prefill_enabled: !!ms.async_prefill_enabled,
+                    async_prefill_max_inflight: Number.isFinite(ms.async_prefill_max_inflight)
+                        ? ms.async_prefill_max_inflight
+                        : 2,
+                    async_prefill_max_queue: Number.isFinite(ms.async_prefill_max_queue)
+                        ? ms.async_prefill_max_queue
+                        : 4,
+                    async_prefill_max_prepared: Number.isFinite(ms.async_prefill_max_prepared)
+                        ? ms.async_prefill_max_prepared
+                        : 4,
+                    async_prefill_max_prepared_bytes: Math.round(
+                        (Number(ms.async_prefill_max_prepared_gib) || 0) * 2 ** 30
+                    ),
+                    async_prefill_prefill_first: !!ms.async_prefill_prefill_first,
+                    async_prefill_backpressure: ms.async_prefill_backpressure !== false,
                     activation_fp16_enabled: !!ms.activation_fp16_enabled,
                     deepseek_v41_engram_ssd_offload:
                         ms.deepseek_v41_engram_ssd_offload_forced

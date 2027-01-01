@@ -3289,6 +3289,7 @@ class VLMBatchedEngine(BaseEngine):
 
     def configure_prefill_helper(self, settings: Any) -> None:
         """Apply the model's Prefill Accelerator choice without a reload."""
+        self._apply_async_prefill_config(settings)
         if self._prefill_helper is not None:
             self._prefill_helper.configure(
                 getattr(settings, "prefill_helper_node_id", None),
@@ -3300,6 +3301,39 @@ class VLMBatchedEngine(BaseEngine):
                 ),
                 getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
+
+    def _apply_async_prefill_config(self, settings: Any) -> None:
+        """Push the async prefill knobs onto the running scheduler's config.
+
+        The knobs are inert without an attached helper session, so this runs
+        even while no Prefill Accelerator is configured.
+        """
+        scheduler = getattr(getattr(self, "_engine", None), "engine", None)
+        scheduler = getattr(scheduler, "scheduler", None)
+        if scheduler is None:
+            return
+        config = scheduler.config
+        config.async_prefill_enabled = bool(
+            getattr(settings, "async_prefill_enabled", False)
+        )
+        config.async_prefill_max_inflight = int(
+            getattr(settings, "async_prefill_max_inflight", 2)
+        )
+        config.async_prefill_max_queue = int(
+            getattr(settings, "async_prefill_max_queue", 4)
+        )
+        config.async_prefill_max_prepared = int(
+            getattr(settings, "async_prefill_max_prepared", 4)
+        )
+        config.async_prefill_max_prepared_bytes = int(
+            getattr(settings, "async_prefill_max_prepared_bytes", 0)
+        )
+        config.async_prefill_prefill_first = bool(
+            getattr(settings, "async_prefill_prefill_first", False)
+        )
+        config.async_prefill_backpressure = bool(
+            getattr(settings, "async_prefill_backpressure", True)
+        )
 
     @property
     def prefill_helper(self) -> PrefillHelperManager | None:

@@ -123,6 +123,15 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Which other Mac helps depends on this setup, not on the model.
         "prefill_helper_node_id",
         "prefill_helper_layers",
+        # Async prefill tuning belongs to the accelerator setup, not to a
+        # model's speed profile.
+        "async_prefill_enabled",
+        "async_prefill_max_inflight",
+        "async_prefill_max_queue",
+        "async_prefill_max_prepared",
+        "async_prefill_max_prepared_bytes",
+        "async_prefill_prefill_first",
+        "async_prefill_backpressure",
         # Only meaningful for checkpoints that carry bfloat16 leaves; the
         # dashboard gates it per model, so a profile must not carry it over.
         "activation_fp16_enabled",

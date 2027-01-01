@@ -715,6 +715,10 @@ class _PrefillState:
     helper: HelperPrefill | None = None
     # The helper session that left this request to this Mac, to time it.
     alone: PrefillHelperSession | None = None
+    # Set when async prefill scheduling admitted this request past the decode
+    # cap; a finished async prefill waits in the prepared queue instead of
+    # taking a decode slot it was never admitted for.
+    async_prefill: bool = False
 
 
 @dataclass
@@ -2341,6 +2345,28 @@ class SchedulerConfig:
     decode_fairness: bool = True
     # When True, own-engine debt shrinks while running rows stay above the floor.
     adaptive_decode_share: bool = True
+    # Asynchronous prefill scheduling (Prefill Accelerator): while the decode
+    # cap is full, the helper prefills waiting requests; finished prompts wait
+    # in the prepared queue and enter decode without a new prefill. Inert
+    # without an attached helper session and long-enough prompts.
+    async_prefill_enabled: bool = False
+    # Concurrent async prefill tasks (the spec's max_concurrent_prefill).
+    async_prefill_max_inflight: int = 2
+    # Async pipeline depth, inflight plus prepared together (the spec's
+    # max_prefill_queue_size); bounds how deep async prefill reaches into
+    # the waiting queue.
+    async_prefill_max_queue: int = 4
+    # Fully prepared requests waiting for a decode slot (max_prepared_requests).
+    async_prefill_max_prepared: int = 4
+    # Prepared KV cache bytes cap (max_prepared_kv_cache_memory); 0 derives
+    # the cap from the free memory headroom while backpressure is on.
+    async_prefill_max_prepared_bytes: int = 0
+    # True runs async prefill chunks ahead of decode debt repayment (the
+    # spec's prefill_priority); False keeps decode fairness in charge.
+    async_prefill_prefill_first: bool = False
+    # True shrinks async production under memory pressure (the spec's
+    # adaptive_backpressure); False keeps the fixed caps only.
+    async_prefill_backpressure: bool = True
     # Set by the engine when MoE expert offload wrapped the model.
     moe_offload_active: bool = False
 
@@ -2907,6 +2933,12 @@ class Scheduler:
         self._chunk_prefilled_tokens = 0
         self._lora_switch: AdapterSwitch | None = None
         self._prefill_states: dict[str, _PrefillState] = {}
+        # Async prefill queue: fully prefilled requests whose KV cache is ready
+        # and waiting for a decode slot. These did NOT take a decode slot during
+        # prefill; they enter BatchGenerator only when a slot frees.
+        self.prepared: deque[Request] = deque()
+        self._prepared_states: dict[str, _PrefillState] = {}
+        self._prepared_bytes: int = 0
         # Prefill Accelerator session for this model (see attach_prefill_helper).
         self._prefill_helper = None
         self._prefill_helper_retry: Callable[[], None] | None = None
@@ -6559,7 +6591,10 @@ class Scheduler:
         hashes: set[bytes] = set()
         # A request paused for prefill eviction waits with its block table.
         active_requests = (
-            list(self.running.values()) + list(self.prefilling) + list(self.waiting)
+            list(self.running.values())
+            + list(self.prefilling)
+            + list(self.prepared)
+            + list(self.waiting)
         )
         for request in active_requests:
             block_table = getattr(request, "block_table", None)
@@ -7636,6 +7671,7 @@ class Scheduler:
             block_size=block_size,
             total_length=len(tokens),
         )
+        state.async_prefill = bool(getattr(request, "_async_prefill_admit", False))
         state.tail_at, state.end_tail = self._prefill_tail_plan(
             request, base_size, len(tokens), boundary_enabled
         )
@@ -8803,6 +8839,156 @@ class Scheduler:
                 )
             )
 
+    # -- asynchronous prefill scheduling ------------------------------------
+
+    def _async_prefill_inflight(self) -> int:
+        """Async requests being prefilled right now."""
+        return sum(
+            1
+            for request in self.prefilling
+            if (state := self._prefill_states.get(request.request_id))
+            is not None
+            and state.async_prefill
+        )
+
+    def _async_prefill_active(self) -> bool:
+        """Whether any request is in the async prefill pipeline."""
+        return bool(self.prepared) or self._async_prefill_inflight() > 0
+
+    def _async_prepared_byte_limit(self) -> int:
+        """The prepared KV bytes cap; 0 means no cap."""
+        configured = self.config.async_prefill_max_prepared_bytes
+        if configured > 0:
+            return configured
+        if not self.config.async_prefill_backpressure or self._memory_limit_bytes <= 0:
+            return 0
+        # Adaptive: keep async production inside half the free headroom, so a
+        # prepared cache never competes with the decodes that drain it.
+        return max(0, (self._memory_limit_bytes - self._current_usage_bytes()) // 2)
+
+    def _async_prefill_room(self) -> bool:
+        """Whether another waiting request may start an async prefill."""
+        if not self.config.async_prefill_enabled or self._prefill_helper is None:
+            return False
+        config = self.config
+        inflight = self._async_prefill_inflight()
+        prepared = len(self.prepared)
+        if inflight >= config.async_prefill_max_inflight:
+            return False
+        if inflight + prepared >= config.async_prefill_max_queue:
+            return False
+        if prepared >= config.async_prefill_max_prepared:
+            return False
+        limit = self._async_prepared_byte_limit()
+        return limit <= 0 or self._prepared_bytes < limit
+
+    @staticmethod
+    def _prepared_cache_bytes(state: _PrefillState) -> int:
+        """KV bytes a prepared request holds besides the model weights."""
+        total = 0
+        for cache in _iter_leaf_caches(state.cache or []):
+            keys = getattr(cache, "keys", None)
+            values = getattr(cache, "values", None)
+            if keys is not None and values is not None:
+                total += keys.nbytes + values.nbytes
+        return total
+
+    def _stage_prepared_request(self, request: Request, state: _PrefillState) -> None:
+        """Hold a fully async-prefilled request until a decode slot frees."""
+        nbytes = self._prepared_cache_bytes(state)
+        self.prepared.append(request)
+        self._prepared_states[request.request_id] = state
+        self._prepared_bytes += nbytes
+        logger.info(
+            "Async prefill prepared %s (%d tokens, %.2f GB KV; %d prepared)",
+            request.request_id,
+            state.tokens_processed,
+            nbytes / 2**30,
+            len(self.prepared),
+        )
+
+    def _drop_prepared_request(self, request_id: str) -> None:
+        """Release a prepared request's KV cache and its accounting."""
+        state = self._prepared_states.pop(request_id, None)
+        if state is not None:
+            self._prepared_bytes = max(
+                0, self._prepared_bytes - self._prepared_cache_bytes(state)
+            )
+        self.prepared = deque(
+            request
+            for request in self.prepared
+            if request.request_id != request_id
+        )
+        self._release_paged_cache_for_request(request_id)
+        self._drop_boundary_snapshots_for_request(request_id)
+
+    def _finish_prefill(
+        self,
+        request: Request,
+        state: _PrefillState,
+        scheduled: list[Request],
+    ) -> None:
+        """Insert a fully prefilled request, or hold an async one when the
+        decode cap is full — an async prefill never takes a decode slot it
+        was not admitted for."""
+        if (
+            state.async_prefill
+            and len(self.running) >= self._effective_max_num_seqs()
+        ):
+            self._stage_prepared_request(request, state)
+            return
+        self._insert_prefilled_request(request, state, scheduled)
+
+    def _adopt_prepared_request(
+        self,
+        request: Request,
+        scheduled: list[Request],
+        rejected: list[RequestOutput],
+    ) -> bool:
+        """Take the head of the prepared queue into decode; False to retry
+        later. A prepared cache only crosses into decode through the scheduler
+        that built it, with the adapter the batch is pinned to; anything else
+        drops it and requeues the request for a normal prefill."""
+        rid = request.request_id
+        state = self._prepared_states.get(rid)
+        if state is None or state.cache is None or not state.last_token:
+            self._drop_prepared_request(rid)
+            self._requeue_prefill_retry(request)
+            return True
+        if self._lora_switch is not None:
+            try:
+                self._lora_switch.select(request.adapter)
+            except AdapterError as exc:
+                self._drop_prepared_request(rid)
+                self.requests.pop(rid, None)
+                self._clear_request_admission_bookkeeping(rid)
+                get_prefill_tracker().remove(rid)
+                rejected.append(
+                    RequestOutput(
+                        request_id=rid,
+                        finished=True,
+                        finish_reason="error",
+                        error=str(exc),
+                    )
+                )
+                return True
+        self._ensure_batch_generator(request.sampling_params)
+        if self.batch_generator is None:
+            return False
+        self.prepared.popleft()
+        self._prepared_states.pop(rid, None)
+        self._prepared_bytes = max(
+            0, self._prepared_bytes - self._prepared_cache_bytes(state)
+        )
+        logger.info(
+            "Async prefill adopted %s into decode without re-prefill "
+            "(%d prepared left)",
+            rid,
+            len(self.prepared),
+        )
+        self._insert_prefilled_request(request, state, scheduled)
+        return True
+
     def _complete_chunked_prefill(
         self,
         request: Request,
@@ -8843,7 +9029,7 @@ class Scheduler:
         # Clean up the prefill-progress tracker entry.
         get_prefill_tracker().remove(rid)
 
-        self._insert_prefilled_request(request, state, scheduled)
+        self._finish_prefill(request, state, scheduled)
 
     def _advance_chunked_prefills(
         self,
@@ -8899,8 +9085,19 @@ class Scheduler:
             if state is None:
                 continue
             if not self._prefill_gate_open():
-                still_prefilling.extendleft(reversed(pending_prefills[index:]))
-                break
+                if (
+                    self.config.async_prefill_prefill_first
+                    and state.async_prefill
+                ):
+                    pass  # Async rows advance even while decode repays.
+                elif self.config.async_prefill_prefill_first:
+                    # Decode keeps its turn; the skipped row stays queued and
+                    # later async rows still advance.
+                    still_prefilling.append(request)
+                    continue
+                else:
+                    still_prefilling.extendleft(reversed(pending_prefills[index:]))
+                    break
             if state.helper is not None and not state.helper.job.ready():
                 # The helper is still on this chunk or an earlier request's.
                 still_prefilling.append(request)
@@ -11868,6 +12065,7 @@ class Scheduler:
             or len(live) != len(stored_end)
             or self.waiting
             or self.prefilling
+            or self.prepared
             or any(rid not in finished_ids for rid in self.running)
         ):
             return
@@ -13586,6 +13784,10 @@ class Scheduler:
         """
         if self._pending_memory_requeue:
             return len(self.running) + len(self.prefilling)
+        if self.prepared:
+            # A prepared KV cache cannot be stored and requeued like a
+            # running row; hard pressure aborts it along with everything else.
+            return 0
         try:
             live = [*self.running.values(), *self.prefilling]
             unfinished = [r for r in self.requests.values() if not r.is_finished()]
@@ -13742,6 +13944,8 @@ class Scheduler:
             self.prefilling = deque(
                 r for r in self.prefilling if r.request_id != request_id
             )
+        if any(request.request_id == request_id for request in self.prepared):
+            self._drop_prepared_request(request_id)
         if keep_cache and prepared is not None:
             store_future = self._submit_abort_store(request, prepared)
 
@@ -13933,6 +14137,7 @@ class Scheduler:
         return bool(
             self.waiting
             or self.prefilling
+            or self.prepared
             or self.running
             or self._pending_async_removes
             or self._deferred_clear_at is not None
@@ -13989,6 +14194,7 @@ class Scheduler:
         active_ids = set(self.running)
         active_ids.update(request.request_id for request in self.waiting)
         active_ids.update(request.request_id for request in self.prefilling)
+        active_ids.update(request.request_id for request in self.prepared)
         self._generation_overflow_recovery_ids.intersection_update(active_ids)
         self._memory_requeue_ids.intersection_update(active_ids)
 
@@ -14070,6 +14276,16 @@ class Scheduler:
                 req.prompt_cache = None
         self.prefilling.clear()
         self._prefill_states.clear()
+        for request in list(self.prepared):
+            failed_ids.append(request.request_id)
+            req = self.requests.pop(request.request_id, None)
+            self._clear_request_admission_bookkeeping(request.request_id)
+            if req is not None:
+                req._extracted_cache = None
+                req.prompt_cache = None
+        self.prepared.clear()
+        self._prepared_states.clear()
+        self._prepared_bytes = 0
         for request in list(self.waiting):
             if request.request_id in kept_ids:
                 continue
@@ -14659,9 +14875,23 @@ class Scheduler:
             self.prefilling[0] if self.prefilling else None
         )
 
+        # Async prefill: a free decode slot takes the oldest fully prepared
+        # request; its prompt never prefills again.
+        while self.prepared and (
+            self._num_admitted_requests() < self._effective_max_num_seqs()
+        ):
+            request = self.prepared[0]
+            if pinned is not None and request.adapter != pinned.adapter:
+                break
+            if not self._adopt_prepared_request(request, scheduled, rejected_outputs):
+                break
+
         while (
             self.waiting
-            and self._num_admitted_requests() < self._effective_max_num_seqs()
+            and (
+                self._num_admitted_requests() < self._effective_max_num_seqs()
+                or self._async_prefill_room()
+            )
         ):
             # Admission pause: set by ProcessMemoryEnforcer when phys
             # crosses soft_threshold. New prefills wait; in-flight requests
@@ -14682,8 +14912,14 @@ class Scheduler:
             # owe repayment for the previous prefill chunk, defer new
             # admissions. This is also the per-step admission budget —
             # prefills can no longer chain back-to-back inside one step
-            # while decodes wait.
-            if not self._prefill_gate_open():
+            # while decodes wait. With prefill priority, a full decode cap
+            # still admits async prefills ahead of the repayment.
+            beyond_cap = self._num_admitted_requests() >= self._effective_max_num_seqs()
+            if not self._prefill_gate_open() and not (
+                self.config.async_prefill_prefill_first
+                and beyond_cap
+                and self._async_prefill_room()
+            ):
                 break
 
             # Store-cache backpressure: when the post-completion pipeline is
@@ -14779,6 +15015,9 @@ class Scheduler:
                 break
 
             request = self.waiting.popleft()
+            # Past the decode cap this admission is an async prefill: it works
+            # for the next free slot instead of taking one now.
+            request._async_prefill_admit = beyond_cap
             try:
                 if self._lora_switch is not None:
                     self._lora_switch.select(request.adapter)
@@ -15336,7 +15575,7 @@ class Scheduler:
                         self._emit_final_boundary_if_needed(state)
                         Scheduler._clear_cache(self)
                         get_prefill_tracker().remove(request.request_id)
-                        self._insert_prefilled_request(request, state, scheduled)
+                        self._finish_prefill(request, state, scheduled)
                     else:
                         self.prefilling.append(request)
                         self._prefill_states[request.request_id] = state
@@ -15452,6 +15691,34 @@ class Scheduler:
             # TurboQuant KV is quantized at the end of _do_external_prefill
             # (fp16 prefill → quantize once); _merge_caches() turns the per
             # request TQ cache into a BatchTurboQuantKVCache on insert.
+
+            if (
+                getattr(request, "_async_prefill_admit", False)
+                and cache_to_use is not None
+                and len(self.running) >= self._effective_max_num_seqs()
+            ):
+                # An async prefill with the decode cap full finished without
+                # its own state; stage the cache so a free slot takes it over.
+                prompt_tokens = request.prompt_token_ids or []
+                state = _PrefillState(
+                    request=request,
+                    cache=cache_to_use,
+                    tokens_remaining=mx.zeros((1, 0), mx.int32),
+                    last_token=last_token,
+                    tokens_processed=max(0, len(prompt_tokens) - 1),
+                    base_size=getattr(request, "cached_tokens", 0) or 0,
+                    emitted_boundaries={},
+                    boundary_enabled=False,
+                    block_size=self.config.paged_cache_block_size,
+                    total_length=len(prompt_tokens),
+                )
+                state.sampler = sampler
+                state.sm = sm
+                state.per_row_lps = (
+                    list(logits_processors) if logits_processors else []
+                )
+                self._stage_prepared_request(request, state)
+                continue
 
             # VLM MTP routing: if a gemma4_assistant drafter is attached, run
             # an extra last-token forward to capture hidden + shared_kv_states,
@@ -16616,6 +16883,8 @@ class Scheduler:
         drafter = _block_drafter_for(self.model)
         if drafter is not None:
             drafter.release_request(request.request_id)
+        if request.request_id in self._prepared_states:
+            self._drop_prepared_request(request.request_id)
         request.status = RequestStatus.WAITING
         request.batch_uid = None
         request.prompt_cache = None
@@ -17335,7 +17604,13 @@ class Scheduler:
 
             chunked_scheduled: list[Request] = []
             chunked_rejected: list[RequestOutput] = []
-            if self.prefilling and prefill_gate_open:
+            if self.prefilling and (
+                prefill_gate_open
+                or (
+                    self.config.async_prefill_prefill_first
+                    and self._async_prefill_active()
+                )
+            ):
                 self._advance_chunked_prefills(
                     chunked_scheduled, chunked_rejected, first=short_first
                 )
@@ -17598,6 +17873,7 @@ class Scheduler:
         self._admin_snapshot = {
             "running_by_id": dict(self.running),
             "waiting": list(self.waiting),
+            "prepared": list(self.prepared),
         }
 
     def snapshot_for_admin(self) -> dict[str, Any]:

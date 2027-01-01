@@ -503,6 +503,14 @@ class ModelSettingsRequest(BaseModel):
     deepseek_v41_ced_prefill_enabled: bool | None = None
     prefill_helper_node_id: str | None = None
     prefill_helper_layers: int | None = None
+    # Asynchronous prefill scheduling (Prefill Accelerator)
+    async_prefill_enabled: bool | None = None
+    async_prefill_max_inflight: int | None = None
+    async_prefill_max_queue: int | None = None
+    async_prefill_max_prepared: int | None = None
+    async_prefill_max_prepared_bytes: int | None = None
+    async_prefill_prefill_first: bool | None = None
+    async_prefill_backpressure: bool | None = None
     thinking_budget_enabled: bool | None = None
     thinking_budget_tokens: int | None = None
     gpu_power_limit_w: int | None = None
@@ -3420,6 +3428,30 @@ async def update_model_settings(
                 status_code=400, detail="prefill_helper_layers must be at least 1"
             )
         current_settings.prefill_helper_layers = layers
+    if "async_prefill_enabled" in sent:
+        current_settings.async_prefill_enabled = bool(request.async_prefill_enabled)
+    if "async_prefill_prefill_first" in sent:
+        current_settings.async_prefill_prefill_first = bool(
+            request.async_prefill_prefill_first
+        )
+    if "async_prefill_backpressure" in sent:
+        current_settings.async_prefill_backpressure = bool(
+            request.async_prefill_backpressure
+        )
+    for name, minimum, default in (
+        ("async_prefill_max_inflight", 1, 2),
+        ("async_prefill_max_queue", 1, 4),
+        ("async_prefill_max_prepared", 1, 4),
+        ("async_prefill_max_prepared_bytes", 0, 0),
+    ):
+        if name in sent:
+            value = getattr(request, name)
+            value = default if value is None else value
+            if value < minimum:
+                raise HTTPException(
+                    status_code=400, detail=f"{name} must be at least {minimum}"
+                )
+            setattr(current_settings, name, value)
     if "qwen4_ple_ssd_offload" in sent:
         current_settings.qwen4_ple_ssd_offload = bool(
             request.qwen4_ple_ssd_offload
@@ -3935,7 +3967,17 @@ async def update_model_settings(
         entry.model_type = staged.model_type
         entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
-    helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
+    helper_fields = {
+        "prefill_helper_node_id",
+        "prefill_helper_layers",
+        "async_prefill_enabled",
+        "async_prefill_max_inflight",
+        "async_prefill_max_queue",
+        "async_prefill_max_prepared",
+        "async_prefill_max_prepared_bytes",
+        "async_prefill_prefill_first",
+        "async_prefill_backpressure",
+    }
     if not _oq_a8_kernels_available():
         # A8 here reaches only the helper's layers.
         helper_fields |= {"a8_prefill_enabled", "a8_prefill_min_tokens"}

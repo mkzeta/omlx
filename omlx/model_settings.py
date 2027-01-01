@@ -580,6 +580,17 @@ class ModelSettings:
     # measured speed). Applied without reloading the model.
     prefill_helper_node_id: Optional[str] = None
     prefill_helper_layers: Optional[int] = None
+    # Asynchronous prefill scheduling: with a Prefill Accelerator attached,
+    # waiting requests prefill while the host decodes at its cap; finished
+    # prompts wait in a prepared queue and enter decode without re-prefill.
+    # The decode cap itself never grows. Applied without reloading the model.
+    async_prefill_enabled: bool = False
+    async_prefill_max_inflight: int = 2
+    async_prefill_max_queue: int = 4
+    async_prefill_max_prepared: int = 4
+    async_prefill_max_prepared_bytes: int = 0
+    async_prefill_prefill_first: bool = False
+    async_prefill_backpressure: bool = True
     # Recast the checkpoint's bfloat16 leaves (scales, norms, embeddings) to
     # float16 after load, so the forward runs on the GPU's native float16 path
     # instead of the emulated bfloat16 one. Quantized payloads are untouched.
