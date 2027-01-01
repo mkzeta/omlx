@@ -418,6 +418,7 @@ def test_listener_timeout_detail_includes_captured_rank_output():
     supervisor._drain(
         io.StringIO(
             f'{launch._EVENT_PREFIX}{{"type":"rank_ready","rank":1}}\n'
+            f'{launch._EVENT_PREFIX}{{"type":"generation_failed","reason":"rank 0 generation thread died: BrokenPipeError: [Errno 32] Broken pipe"}}\n'
             "RuntimeError: CUDA driver version is insufficient\n"
         ),
         supervisor._stdout,
@@ -429,6 +430,10 @@ def test_listener_timeout_detail_includes_captured_rank_output():
 
     detail = str(excinfo.value)
     assert "rank-zero inference endpoint did not start listening" in detail
+    assert (
+        "last reported failure: rank 0 generation thread died: BrokenPipeError"
+        in detail
+    )
     assert "RuntimeError: CUDA driver version is insufficient" in detail
     assert launch._EVENT_PREFIX not in detail
 

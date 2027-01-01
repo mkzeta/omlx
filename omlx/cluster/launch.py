@@ -2701,6 +2701,7 @@ class DistributedJobSupervisor:
                     raise DistributedLaunchError(self._exit_detail(returncode))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    self._wait_for_launcher_output()
                     raise TimeoutError(
                         f"distributed model did not load within "
                         f"{self.load_timeout:.1f}s"
@@ -2754,6 +2755,8 @@ class DistributedJobSupervisor:
                     return
             except OSError:
                 time.sleep(0.05)
+        with self._condition:
+            self._wait_for_launcher_output()
         raise TimeoutError(
             "rank-zero inference endpoint did not start listening"
             f"{self._timeout_suffix()}"
@@ -3198,13 +3201,19 @@ class DistributedJobSupervisor:
         return detail
 
     def _timeout_suffix(self) -> str:
+        reason = self._failure_reason() or self._runtime_failure_reason()
         stdout = [
             line for line in self._stdout if not line.startswith(_EVENT_PREFIX)
         ]
         lines = tuple(self._stderr)[-20:] + tuple(stdout[-20:])
-        if not lines:
+        parts = []
+        if reason:
+            parts.append(f"last reported failure: {reason}")
+        if lines:
+            parts.append("captured launcher output:\n" + "\n".join(lines))
+        if not parts:
             return ""
-        return "; captured launcher output:\n" + "\n".join(lines)
+        return "; " + "; ".join(parts)
 
     def status(self) -> DistributedJobStatus:
         process = self.process
