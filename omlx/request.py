@@ -346,6 +346,7 @@ class Request:
     )
     prefill_offload_pauses: int = 0  # Pauses that released MoE offload slots
     packed_prefill_excluded: bool = False  # Retries alone after a failed pack
+    join_waited: bool = False
     # Set by the scheduler when async prefill admits this request past the
     # decode cap; a finished async prefill waits in the prepared queue.
     _async_prefill_admit: bool = False
