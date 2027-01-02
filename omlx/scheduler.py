@@ -2161,6 +2161,9 @@ def _get_attr_or_key(obj: Any, name: str) -> Any:
 # time stays at parity with fairness off; 1.0 buys ~5x decode at ~16%
 # batch-completion cost.
 _DECODE_FAIR_SHARE = 0.5
+# Async prefill chunks run their prompt layers on the helper Mac, so they owe
+# decode a higher ratio than local chunks; the prepared queue absorbs the stretch.
+_ASYNC_DECODE_FAIR_SHARE = 1.0
 # Per-row decode rate that the adaptive share leaves to running requests.
 # Decode time beyond it only delays queued prompts, so the debt stops there.
 _DECODE_RATE_FLOOR_TPS = 10.0
@@ -2205,18 +2208,20 @@ def _graphics_residual() -> int | None:
     )
 
 
-def _decode_share_for_floor(row_decode_tps: float | None) -> float:
+def _decode_share_for_floor(
+    row_decode_tps: float | None, cap: float = _DECODE_FAIR_SHARE
+) -> float:
     """Debt ratio that holds each running row at the rate floor.
 
     A row at ``row_decode_tps`` needs ``floor / row_decode_tps`` of wall time.
-    It never exceeds the fixed share, which also applies before any measurement.
+    It never exceeds ``cap``, which also applies before any measurement.
     """
     if not row_decode_tps or row_decode_tps <= 0.0:
-        return _DECODE_FAIR_SHARE
+        return cap
     fraction = _DECODE_RATE_FLOOR_TPS / row_decode_tps
     if fraction >= 1.0:
-        return _DECODE_FAIR_SHARE
-    return min(_DECODE_FAIR_SHARE, fraction / (1.0 - fraction))
+        return cap
+    return min(cap, fraction / (1.0 - fraction))
 
 
 def _ceil_to_contended_grid(tokens: int) -> int:
@@ -7415,7 +7420,7 @@ class Scheduler:
             self._row_decode_tps = None
         return time.perf_counter() >= self._prefill_hold_deadline()
 
-    def _accrue_decode_debt(self, chunk_seconds: float) -> None:
+    def _accrue_decode_debt(self, chunk_seconds: float, async_row: bool = False) -> None:
         if not self._decode_fairness:
             return
         chunk_seconds = max(0.0, chunk_seconds)
@@ -7424,9 +7429,10 @@ class Scheduler:
         # Another engine's decode rate is not visible here, so it gets the fixed share.
         others_decoding = self._others_decoding()
         if self.running:
-            ratio = _DECODE_FAIR_SHARE
+            cap = _ASYNC_DECODE_FAIR_SHARE if async_row else _DECODE_FAIR_SHARE
+            ratio = cap
             if self._adaptive_decode_share and not others_decoding:
-                ratio = _decode_share_for_floor(self._row_decode_tps)
+                ratio = _decode_share_for_floor(self._row_decode_tps, cap)
             self._decode_time_owed_s += chunk_seconds * ratio
         elif others_decoding:
             deadline = time.perf_counter() + chunk_seconds * _DECODE_FAIR_SHARE
@@ -8309,7 +8315,7 @@ class Scheduler:
             rate = total_tokens / chunk_dt
             if self._prefill_tps_best is None or rate > self._prefill_tps_best:
                 self._prefill_tps_best = rate
-        self._accrue_decode_debt(chunk_dt)
+        self._accrue_decode_debt(chunk_dt, head.state.async_prefill)
         done = [plan.state.tokens_remaining.shape[1] == 0 for plan in plans]
         for index, plan in enumerate(plans):
             state = plan.state

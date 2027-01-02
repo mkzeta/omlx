@@ -647,3 +647,28 @@ def test_uncontended_short_packable_request_prefills_before_inflight_chunk(clock
     assert "chat" in scheduler.running
     assert all(tokens < 4096 for _, tokens in forwards[1])
     assert "inflight" in scheduler._prefill_states
+
+
+def test_async_row_owes_more_debt_than_local_row():
+    """Async prefill chunks accrue debt at the async cap, above the local one."""
+    scheduler = make_scheduler()
+    scheduler.running = {"r1": MagicMock()}
+    scheduler._accrue_decode_debt(0.5)
+    local_debt = scheduler._decode_time_owed_s
+    scheduler._decode_time_owed_s = 0.0
+    scheduler._accrue_decode_debt(0.5, async_row=True)
+    assert local_debt == pytest.approx(0.25)
+    assert scheduler._decode_time_owed_s == pytest.approx(0.5)
+
+
+def test_async_cap_raises_debt_when_row_rate_dips():
+    """The adaptive floor never lifts the debt above the async cap."""
+    scheduler = make_scheduler()
+    scheduler.running = {"r1": MagicMock()}
+    scheduler._row_decode_tps = 13.0
+    scheduler._accrue_decode_debt(1.0)
+    local_debt = scheduler._decode_time_owed_s
+    scheduler._decode_time_owed_s = 0.0
+    scheduler._accrue_decode_debt(1.0, async_row=True)
+    assert local_debt == pytest.approx(0.5)
+    assert scheduler._decode_time_owed_s == pytest.approx(1.0)
